@@ -25,7 +25,7 @@ files, share public links, edit excluded folders and the proxy, sign in, and fin
    # on distributions that protect the system Python (Arch, CachyOS, Debian 12+):
    pip install --break-system-packages yandexdisk
    # or through npm (installs the Python package on first run):
-   npm install -g yandexdisk
+   npm install -g yandexdisk-js
    ```
 
 3. Start it.
