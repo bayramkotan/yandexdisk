@@ -88,8 +88,11 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
   limit, start/stop, sync now, and the latest synced items.
 - **Activity** — every synced item the daemon reported, kept locally, with search and filters.
 - **Stuck files** — files the Yandex server keeps refusing (HTTP 5xx on a delta upload, "server failure"),
-  found in the daemon's own log, with one-click re-upload from scratch: the files are parked outside the
-  folder, the daemon removes the old copies, the files go back and upload fresh. Nothing is deleted locally.
+  found in the daemon's own log, with one-click repair: the files are parked outside the folder until the
+  old copies leave the server, uploaded fresh under temporary names the daemon has never seen, then given
+  their own names back. Every step is confirmed from the daemon's log, the daemon is restarted when it
+  sits in its two-minute retry delay, each file shows where it is, a repair can be cancelled at any
+  moment, and past repairs are listed. Nothing is deleted locally.
 - **Public links** — share files and folders, copy, open or remove links.
 - **General** — start at login, run sync as a system service, desktop shortcuts (Yandex Disk folder,
   control center, service page), automatic repair of stuck files, start or stop sync with the app, tray
@@ -123,7 +126,7 @@ yandexdisk start | stop | restart | sync
 yandexdisk publish PATH       share and print the public link
 yandexdisk unpublish PATH
 yandexdisk repair             list files the server keeps refusing
-yandexdisk repair --all       re-upload all of them from scratch (or name the files)
+yandexdisk repair --all       repair all of them (or name the files; --no-restart keeps the daemon running)
 yandexdisk repair --restore   put back files parked by an interrupted repair
 yandexdisk service install    run the daemon as a systemd user service (status, start, stop,
                               restart, disable, remove, logs, linger on|off)

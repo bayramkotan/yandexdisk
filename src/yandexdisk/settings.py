@@ -45,6 +45,7 @@ DEFAULTS: dict[str, Any] = {
     "auto_repair_after": 2,             # ... once a file has failed this many times
     "auto_repair_cooldown": 60,         # minutes before the same file is tried again
     "auto_repair_notify": True,
+    "repair_restart_daemon": True,      # restart the daemon to skip its 2-minute retry delay
     "shortcut_folder": False,
     "shortcut_app": False,
     "shortcut_service": False,

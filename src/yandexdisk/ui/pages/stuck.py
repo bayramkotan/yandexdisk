@@ -3,21 +3,22 @@ from __future__ import annotations
 import os
 import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ... import icons, repair
-from ...repair_runner import STEPS
 from ..widgets import Page, StatusDot, ago, button, label, row
+from .settings_pages import _check as _check_setting
 
 
 class StuckPage(Page):
     key = "stuck"
     title = "Stuck files"
     lead = ("Files the Yandex server keeps refusing. The daemon sends a changed file as a delta against the "
-            "copy on the server; when the server rejects it, sync stays in error. Re-uploading sends the "
-            "file again from scratch.")
+            "copy on the server; when the server rejects it, sync stays in error. A repair takes the file out "
+            "so the old copy leaves the server, uploads it fresh under a temporary name the daemon has never "
+            "seen, then gives it its own name back.")
     icon_name = "warn"
 
     def build(self):
@@ -71,13 +72,33 @@ class StuckPage(Page):
                                   f"{repair.REUPLOAD_DIR} and the old copies on Yandex Disk go to the Trash.",
                                   "Faint", wrap=True))
 
+        from PySide6.QtWidgets import QCheckBox, QPlainTextEdit
+        opt = _check_setting(ctx, "repair_restart_daemon",
+                             "Restart the daemon during a repair to skip its two-minute retry delay")
+        self.body.addWidget(opt)
+
         # progress of a running repair
         box = self.section("Progress")
+        top = QHBoxLayout()
+        self.elapsed = label("No repair is running.", "StatValue")
+        self.daemon_lbl = label("", "Muted")
+        self.b_cancel = button("Cancel and put the files back", "stop", "Danger")
+        self.b_cancel.clicked.connect(self._cancel)
+        self.b_cancel.hide()
+        top.addWidget(self.elapsed)
+        top.addSpacing(14)
+        top.addWidget(self.daemon_lbl, 1)
+        top.addWidget(self.b_cancel)
+        self.b_report = button("Copy repair report", "copy")
+        self.b_report.clicked.connect(self._copy_report)
+        self.b_report.hide()
+        top.addWidget(self.b_report)
+        box.addLayout(top)
         self.steps = []
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        for i, text in enumerate(STEPS):
+        grid.setVerticalSpacing(6)
+        for i, text in enumerate(repair.PHASES[:4]):
             dot = StatusDot(10)
             dot.set_state("stopped")
             lb = label(f"{i + 1}. {text}", "Muted")
@@ -86,16 +107,51 @@ class StuckPage(Page):
             self.steps.append((dot, lb))
         grid.setColumnStretch(1, 1)
         box.addLayout(grid)
-        self.detail = label("No repair is running.", "Faint", wrap=True, select=True)
+        self.jobs = QTableWidget(0, 2)
+        self.jobs.setHorizontalHeaderLabels(["File", "Where it is now"])
+        self.jobs.verticalHeader().hide()
+        self.jobs.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.jobs.setSelectionMode(QAbstractItemView.NoSelection)
+        self.jobs.setShowGrid(False)
+        self.jobs.setMinimumHeight(150)
+        jh = self.jobs.horizontalHeader()
+        jh.setSectionResizeMode(0, QHeaderView.Stretch)
+        jh.setSectionResizeMode(1, QHeaderView.Stretch)
+        box.addWidget(self.jobs)
+        self.events = QPlainTextEdit()
+        self.events.setReadOnly(True)
+        self.events.setObjectName("Mono")
+        self.events.setMaximumHeight(150)
+        self.events.setPlaceholderText("What the repair does and what the daemon reports appears here.")
+        box.addWidget(self.events)
+        self.detail = label("", "Faint", wrap=True, select=True)
         box.addWidget(self.detail)
 
+        hbox = self.section("Recent repairs")
+        self.hist = QTableWidget(0, 4)
+        self.hist.setHorizontalHeaderLabels(["When", "Fixed", "Still failing", "Took"])
+        self.hist.verticalHeader().hide()
+        self.hist.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.hist.setShowGrid(False)
+        self.hist.setMinimumHeight(120)
+        hh2 = self.hist.horizontalHeader()
+        for k in range(4):
+            hh2.setSectionResizeMode(k, QHeaderView.Stretch if k in (1, 2) else QHeaderView.ResizeToContents)
+        hbox.addWidget(self.hist)
+
+        self._clock = QTimer(self)
+        self._clock.timeout.connect(self._progress)
         ctx.stuckChanged.connect(self.reload)
-        ctx.repairer.step.connect(self._step)
+        ctx.repairer.changed.connect(self._progress)
         ctx.repairer.finished.connect(self._done)
+        ctx.daemon.statusChanged.connect(lambda st: self.daemon_lbl.setText(
+            f"Daemon: {st.title.lower()}" + (f", at {st.error_path}" if st.error_path else "")))
         self.reload(ctx.stuck)
 
     # ------------------------------------------------------------------ data
     def on_show(self):
+        self._load_history()
+        self._progress()
         self.cb_auto.setChecked(bool(self.ctx.settings["auto_repair"]))
         self.ctx.refresh_stuck(force=True)
 
@@ -152,7 +208,7 @@ class StuckPage(Page):
             return
         for b in (self.b_all, self.b_sel):
             b.setEnabled(False)
-        self._step(0, "Moving files out")
+        self._progress()
 
     def _show(self):
         sel = self._selected()
@@ -173,20 +229,69 @@ class StuckPage(Page):
         self.reload()
 
     # -------------------------------------------------------------- progress
-    def _step(self, idx: int, detail: str):
+    def _progress(self):
+        e = self.ctx.repairer.engine
+        if e is None:
+            return
+        running = not e.finished
+        self.b_cancel.setVisible(running)
+        self.b_report.setVisible(True)
+        if running and not self._clock.isActive():
+            self._clock.start(1000)
+        elif not running:
+            self._clock.stop()
+        m, sec = divmod(int(e.elapsed), 60)
+        self.elapsed.setText(("Repairing, " if running else "Finished in ") + f"{m}:{sec:02d}")
         for i, (dot, lb) in enumerate(self.steps):
-            if i < idx:
-                dot.set_state("idle")
-                lb.setObjectName("")
-            elif i == idx:
-                dot.set_state("busy")
-                lb.setObjectName("StatValue")
-            else:
-                dot.set_state("stopped")
-                lb.setObjectName("Muted")
+            state = "idle" if e.phase > i else ("busy" if e.phase == i and running else "stopped")
+            dot.set_state(state)
+            lb.setObjectName("StatValue" if state == "busy" else ("" if state == "idle" else "Muted"))
             lb.style().unpolish(lb)
             lb.style().polish(lb)
-        self.detail.setText(detail)
+        jobs = list(e.jobs.values())
+        self.jobs.setRowCount(len(jobs))
+        colors = {"done": "#2FB487", "failed": "#EE5A5E"}
+        for r, j in enumerate(jobs):
+            it = QTableWidgetItem(icons.icon("check" if j.step == "done" else "fail" if j.step == "failed" else "sync",
+                                             colors.get(j.step, "#8D95A3")), j.rel)
+            it.setToolTip("\n".join(j.seen) or j.rel)
+            self.jobs.setItem(r, 0, it)
+            d = QTableWidgetItem(j.detail)
+            d.setToolTip("\n".join(j.seen) or j.detail)
+            self.jobs.setItem(r, 1, d)
+        text = "\n".join(e.events)
+        if self.events.toPlainText() != text:
+            self.events.setPlainText(text)
+            self.events.verticalScrollBar().setValue(self.events.verticalScrollBar().maximum())
+        busy = self.ctx.repairer.running
+        for b in (self.b_all, self.b_sel):
+            b.setEnabled(bool(self.ctx.stuck) and not busy)
+
+    def _copy_report(self):
+        e = self.ctx.repairer.engine
+        if e is None:
+            return
+        lines = list(e.events) + [""] + [f"{j.step:9} {j.rel}  {j.detail}" for j in e.jobs.values()]
+        for j in e.jobs.values():
+            if j.seen:
+                lines += ["", f"daemon log for {j.rel}:"] + [f"  {s}" for s in j.seen]
+        self.ctx.copy("\n".join(lines), "Repair report copied")
+
+    def _cancel(self):
+        if QMessageBox.question(self, "Cancel the repair",
+                                "Stop the repair and put every file back under its own name?") == QMessageBox.Yes:
+            self.ctx.repairer.cancel()
+
+    def _load_history(self):
+        rows = repair.load_history()[:20]
+        self.hist.setRowCount(len(rows))
+        for r, h in enumerate(rows):
+            self.hist.setItem(r, 0, QTableWidgetItem(time.strftime("%Y-%m-%d %H:%M", time.localtime(h["time"]))
+                                                     + ("  (cancelled)" if h.get("cancelled") else "")))
+            self.hist.setItem(r, 1, QTableWidgetItem(", ".join(os.path.basename(p) for p in h["fixed"]) or "—"))
+            self.hist.setItem(r, 2, QTableWidgetItem(", ".join(os.path.basename(p) for p in h["failed"]) or "—"))
+            m, sec = divmod(int(h.get("seconds", 0)), 60)
+            self.hist.setItem(r, 3, QTableWidgetItem(f"{m}:{sec:02d}"))
 
     def _done(self, res: dict):
         fixed, still = res["fixed"], res["still"]
@@ -206,5 +311,6 @@ class StuckPage(Page):
             parts.append(res["warning"])
         text = " ".join(parts) or "Nothing to do."
         self.detail.setText(text)
+        self._load_history()
         self.ctx.notify("Stuck files", text, "warn" if still else "info", force=True)
         self.ctx.refresh_stuck(force=True)

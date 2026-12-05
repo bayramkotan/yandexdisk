@@ -181,29 +181,6 @@ def _status_now():
     return parse_status(out, code)
 
 
-def _wait_ready(moved: list[str], label: str, timeout: float = 900) -> object:
-    import time
-    from .status import WORKING_STATES
-    start = time.time()
-    seen_work = False
-    while True:
-        time.sleep(5)
-        st = _status_now()
-        waited = time.time() - start
-        print(f"  {label}: {st.title.lower()}" + (f" ({st.progress_pct:.0f}%)" if st.progress_pct else ""),
-              flush=True)
-        if st.state in WORKING_STATES:
-            seen_work = True
-            continue
-        if waited < 15 and not seen_work:
-            continue
-        if st.state == "idle" or (st.state == "error" and st.error_path not in moved):
-            return st
-        if waited > timeout:
-            print(f"  {label}: timed out after {int(waited)} s")
-            return st
-
-
 def cmd_repair(a) -> int:
     from . import repair, ydconfig
     if a.restore:
@@ -235,25 +212,32 @@ def cmd_repair(a) -> int:
     if not st.running:
         print("Sync is stopped. Start it first: yandexdisk start")
         return 1
-    session = repair.new_session(sync_dir)
-    moved, skipped = repair.park(session, targets)
-    for p in skipped:
-        print(f"skip (not on this computer): {p}")
-    if not moved:
-        repair.restore(session)
-        return 1
-    print(f"1. Moved {len(moved)} files out to {session.root}")
-    _daemon(["sync"], capture=True)
-    print("2. Waiting for the daemon to remove the old copies")
-    _wait_ready(moved, "removing")
-    restored, renamed = repair.restore(session)
-    print(f"3. Moved {len(restored)} files back" + (f", {len(renamed)} renamed" if renamed else ""))
-    _daemon(["sync"], capture=True)
-    print("4. Waiting for the fresh upload")
-    st = _wait_ready(moved, "uploading")
-    still = [p for p in moved if p == st.error_path]
-    print(f"Done: {len(moved) - len(still)} fixed" + (f", still failing: {', '.join(still)}" if still else ""))
-    return 1 if still else 0
+    import time
+
+    def restart():
+        _daemon(["stop"], capture=True)
+        time.sleep(2)
+        _daemon(["start", *_cfg_args()], capture=True)
+
+    eng = repair.RepairEngine(sync_dir, targets, kick=lambda: _daemon(["sync"], capture=True),
+                              restart=restart, restart_when_stuck=not a.no_restart)
+    shown = 0
+    try:
+        while True:
+            for line in eng.events[shown:]:
+                print(line, flush=True)
+            shown = len(eng.events)
+            if not eng.tick(_status_now()):
+                break
+            time.sleep(3)
+    except KeyboardInterrupt:
+        print("\nInterrupted, putting the files back")
+        eng.cancel()
+    for line in eng.events[shown:]:
+        print(line)
+    for j in eng.jobs.values():
+        print(f"  {'ok  ' if j.step == 'done' else 'FAIL'}  {j.rel}  {j.detail}")
+    return 1 if eng.failed else 0
 
 
 def cmd_service(a) -> int:
@@ -377,6 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("paths", nargs="*", help="files to re-upload, relative to the Yandex Disk folder")
     p.add_argument("--all", action="store_true", help="re-upload every stuck file")
     p.add_argument("--restore", action="store_true", help="put back files parked by an unfinished repair")
+    p.add_argument("--no-restart", action="store_true", help="never restart the daemon to skip its retry delay")
     p.set_defaults(func=cmd_repair)
     p = sub.add_parser("service", help="run the daemon as a systemd user service")
     p.add_argument("action", choices=["status", "install", "enable", "disable", "remove", "start", "stop",

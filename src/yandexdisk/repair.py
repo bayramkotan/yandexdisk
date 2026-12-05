@@ -143,6 +143,7 @@ class Session:
     files: list[str] = field(default_factory=list)
     created: float = 0.0
     phase: str = "out"              # out | back | done
+    temp: dict = field(default_factory=dict)      # rel -> temporary name inside the folder
 
     @property
     def manifest(self) -> Path:
@@ -151,12 +152,20 @@ class Session:
     def save(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         tmp = self.manifest.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"sync_dir": self.sync_dir, "files": self.files,
+        tmp.write_text(json.dumps({"sync_dir": self.sync_dir, "files": self.files, "temp": self.temp,
                                    "created": self.created, "phase": self.phase}, indent=2), encoding="utf-8")
         tmp.replace(self.manifest)
 
     def parked(self) -> list[str]:
-        return [f for f in self.files if (self.root / "files" / f).exists()]
+        """Files not yet back under their own name: parked here, or waiting under a temporary name."""
+        base = Path(self.sync_dir)
+        out = []
+        for f in self.files:
+            if (self.root / "files" / f).exists():
+                out.append(f)
+            elif f in self.temp and (base / self.temp[f]).exists():
+                out.append(f)
+        return out
 
 
 def new_session(sync_dir: str) -> Session:
@@ -177,7 +186,8 @@ def load_sessions() -> list[Session]:
         except (OSError, ValueError):
             continue
         s = Session(root=d, sync_dir=data.get("sync_dir", ""), files=data.get("files", []),
-                    created=data.get("created", 0.0), phase=data.get("phase", "out"))
+                    created=data.get("created", 0.0), phase=data.get("phase", "out"),
+                    temp=data.get("temp", {}))
         if s.parked():
             out.append(s)
         else:
@@ -213,6 +223,8 @@ def restore(session: Session) -> tuple[list[str], list[str]]:
     session.save()
     for rel in list(session.files):
         src = session.root / "files" / rel
+        if not src.exists() and rel in session.temp and (base / session.temp[rel]).exists():
+            src = base / session.temp[rel]          # waiting under its temporary name
         if not src.exists():
             continue
         dst = base / rel
@@ -233,3 +245,332 @@ def restore(session: Session) -> tuple[list[str], list[str]]:
     else:
         session.save()
     return restored, renamed
+
+
+# ------------------------------------------------------------------ engine
+def temp_name(rel: str) -> str:
+    """A name the daemon has never seen, next to the original: a.md -> a.reupload-1a2b.md"""
+    p = Path(rel)
+    tag = f"{int(time.time()) & 0xffff:04x}"
+    return str(p.with_name(f"{p.stem}.reupload-{tag}{p.suffix}"))
+
+
+class LogFollower:
+    """Reads lines appended to core.log since it was created (survives rotation)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        try:
+            self.pos = path.stat().st_size
+        except OSError:
+            self.pos = 0
+        self.partial = ""
+
+    def read(self) -> list[str]:
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return []
+        if size < self.pos:              # rotated
+            self.pos = 0
+        if size == self.pos:
+            return []
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(self.pos)
+                data = fh.read(4 * 1024 * 1024)
+                self.pos = fh.tell()
+        except OSError:
+            return []
+        text = self.partial + data.decode("utf-8", errors="replace")
+        lines = text.split("\n")
+        self.partial = lines.pop()
+        return lines
+
+
+# per-file steps
+PARKED, REMOVED, UPLOADING, UPLOADED, RENAMED, DONE, FAILED = (
+    "parked", "removed", "uploading", "uploaded", "renamed", "done", "failed")
+STEP_TEXT = {
+    PARKED: "Moved out, waiting for the old copy to leave the server",
+    REMOVED: "Old copy removed from the server",
+    UPLOADING: "Uploading fresh under a temporary name",
+    UPLOADED: "Uploaded fresh",
+    RENAMED: "Back under its own name, waiting for the server to rename it",
+    DONE: "Fixed",
+    FAILED: "Still refused by the server",
+}
+PHASES = ["Move the files out", "Wait for the server to drop the old copies",
+          "Upload them fresh under temporary names", "Give them their names back", "Done"]
+
+_RE_OK = re.compile(r'"(?P<path>[^"]+)"\s+(?P<code>2\d\d)\s*$')
+_RE_BAD = re.compile(r'"(?P<path>[^"]+)"\s+(?P<code>5\d\d)\s*$')
+_RE_GONE = re.compile(r'\b(DELETE|REMOVE|TRASH|unlink|deleted|removed)\b', re.I)
+
+
+@dataclass
+class FileJob:
+    rel: str
+    temp: str = ""
+    step: str = PARKED
+    detail: str = ""
+    seen: list = field(default_factory=list)     # last log lines about this file
+    attempts: int = 0
+
+
+class RepairEngine:
+    """Pure state machine. Drive it with tick(status) every couple of seconds.
+
+    Why temporary names: after the old copy leaves the server, the daemon's own
+    database still remembers the file's old version under its old name, so the
+    same name can be uploaded as a delta again and be refused again. Uploading
+    under a name the daemon has never seen forces a full upload; renaming it back
+    afterwards is a server-side move, not another upload."""
+
+    REMOVE_TIMEOUT = 4 * 60
+    UPLOAD_TIMEOUT = 10 * 60
+    RENAME_TIMEOUT = 3 * 60
+    SETTLE = 12          # seconds before a quiet daemon is trusted
+    IDLE_GRACE = 30      # idle without a busy phase counts as done after this
+    ERROR_GRACE = 45     # error on another file counts as done after this
+
+    def __init__(self, sync_dir: str, rel_paths: list[str], kick=None, restart=None, now=None,
+                 restart_when_stuck: bool = True):
+        self.sync_dir = str(Path(sync_dir).expanduser())
+        self.base = Path(self.sync_dir)
+        self.kick = kick or (lambda: None)
+        self.restart = restart or (lambda: None)
+        self.restart_when_stuck = restart_when_stuck
+        self.log = LogFollower(self.base / ".sync" / "core.log")
+        self.session = new_session(self.sync_dir)
+        self.jobs: dict[str, FileJob] = {}
+        self.skipped: list[str] = []
+        self.phase = 0
+        self.started = now or time.time()
+        self.phase_started = self.started
+        self.saw_busy = False
+        self.events: list[str] = []
+        self.finished = False
+        self.cancelled = False
+        self._kicked_restart = False
+        moved, self.skipped = park(self.session, rel_paths)
+        for rel in moved:
+            self.jobs[rel] = FileJob(rel=rel, detail=STEP_TEXT[PARKED])
+        self._event(f"Moved {len(moved)} files out" + (f", skipped {len(self.skipped)} not on this computer"
+                                                         if self.skipped else ""))
+        if not moved:
+            self.finished = True
+            restore(self.session)
+            return
+        self._enter(1)
+
+    # ------------------------------------------------------------ helpers
+    def _event(self, text: str):
+        self.events.append(f"{time.strftime('%H:%M:%S')}  {text}")
+        del self.events[:-300]
+
+    def _enter(self, phase: int):
+        self.phase = phase
+        self.phase_started = time.time()
+        self.saw_busy = False
+        self._kicked_restart = False
+        self._event(PHASES[phase] if phase < len(PHASES) else "Done")
+        self.kick()
+
+    def _jobs(self, *steps) -> list[FileJob]:
+        return [j for j in self.jobs.values() if j.step in steps]
+
+    def _match(self, line: str):
+        for j in self.jobs.values():
+            for name in (j.rel, j.temp):
+                if name and f'"{name}"' in line:
+                    yield j, name
+
+    def _scan(self, lines: list[str]):
+        for line in lines:
+            for j, name in self._match(line):
+                j.seen.append(line.strip()[-200:])
+                del j.seen[:-8]
+                ok = _RE_OK.search(line)
+                bad = _RE_BAD.search(line) or ("Core ERROR" in line and f'"{name}"' in line)
+                if name == j.rel and j.step == PARKED and (_RE_GONE.search(line) or (ok and "PUT" not in line)):
+                    j.step = REMOVED
+                    j.detail = STEP_TEXT[REMOVED]
+                    self._event(f"{j.rel}: old copy left the server")
+                elif name == j.temp and j.step == UPLOADING:
+                    if ok and ok.group("path") == name and "PUT" in line:
+                        j.step = UPLOADED
+                        j.detail = STEP_TEXT[UPLOADED]
+                        self._event(f"{j.rel}: uploaded fresh")
+                    elif bad:
+                        j.attempts += 1
+                        j.detail = "The server refused the fresh upload too" + (
+                            f" (HTTP {bad.group('code')})" if hasattr(bad, "group") else "")
+                elif name == j.rel and j.step == RENAMED:
+                    if ok:
+                        j.step = DONE
+                        j.detail = STEP_TEXT[DONE]
+                        self._event(f"{j.rel}: fixed")
+                    elif bad:
+                        j.detail = "The server refused the rename; it keeps trying"
+
+    def _settled(self, status) -> bool:
+        """The daemon went through a busy phase (or enough time passed) and is quiet now."""
+        from .status import IDLE, ERROR, WORKING_STATES
+        if status is None:
+            return False
+        if status.state in WORKING_STATES:
+            self.saw_busy = True
+            return False
+        waited = time.time() - self.phase_started
+        if waited < self.SETTLE:
+            return False
+        if status.state == IDLE and (self.saw_busy or waited > self.IDLE_GRACE):
+            return True
+        if status.state == ERROR and status.error_path and status.error_path not in self._names():
+            return self.saw_busy or waited > self.ERROR_GRACE
+        return False
+
+    def _names(self) -> set[str]:
+        return {n for j in self.jobs.values() for n in (j.rel, j.temp) if n}
+
+    def _maybe_restart(self, status):
+        """A daemon in error retries only every two minutes; a restart makes it look now."""
+        from .status import ERROR
+        if (self.restart_when_stuck and not self._kicked_restart and status is not None
+                and status.state == ERROR and time.time() - self.phase_started > 20):
+            self._kicked_restart = True
+            self._event("The daemon is waiting out its retry delay, restarting it to go on now")
+            self.restart()
+
+    # ------------------------------------------------------------- driving
+    def tick(self, status=None) -> bool:
+        """Advance. Returns True while work remains."""
+        if self.finished:
+            return False
+        self._scan(self.log.read())
+        waited = time.time() - self.phase_started
+
+        if self.phase == 1:                                   # wait for server removal
+            self._maybe_restart(status)
+            pending = self._jobs(PARKED)
+            if not pending or self._settled(status) or waited > self.REMOVE_TIMEOUT:
+                if pending and waited > self.REMOVE_TIMEOUT:
+                    self._event("No sign of the removal after 4 minutes, going on with fresh names")
+                for j in pending:
+                    j.step = REMOVED
+                    j.detail = STEP_TEXT[REMOVED]
+                # put files back under temporary names
+                for j in self.jobs.values():
+                    j.temp = temp_name(j.rel)
+                    self.session.temp[j.rel] = j.temp
+                    src = self.session.root / "files" / j.rel
+                    dst = self.base / j.temp
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src), str(dst))
+                    j.step = UPLOADING
+                    j.detail = STEP_TEXT[UPLOADING]
+                self.session.phase = "temp"
+                self.session.save()
+                self._enter(2)
+            return True
+
+        if self.phase == 2:                                   # wait for fresh uploads
+            self._maybe_restart(status)
+            pending = self._jobs(UPLOADING)
+            settled = self._settled(status)
+            if settled:
+                for j in pending:
+                    if j.attempts == 0:
+                        j.step = UPLOADED
+                        j.detail = STEP_TEXT[UPLOADED] + " (the daemon went quiet without an error)"
+            if not self._jobs(UPLOADING) or waited > self.UPLOAD_TIMEOUT or (settled and pending):
+                for j in self._jobs(UPLOADING):
+                    j.step = FAILED
+                    j.detail = j.detail or "No upload seen within 10 minutes"
+                # give every file its own name back (failed ones too: never leave temp names behind)
+                for j in self.jobs.values():
+                    src, dst = self.base / j.temp, self.base / j.rel
+                    if src.exists() and not dst.exists():
+                        src.rename(dst)
+                        if j.step != FAILED:
+                            j.step = RENAMED
+                            j.detail = STEP_TEXT[RENAMED]
+                    elif src.exists() and dst.exists():
+                        j.detail += f" — kept as {Path(j.temp).name} because {Path(j.rel).name} exists again"
+                self.session.phase = "back"
+                self.session.save()
+                self._enter(3)
+            return True
+
+        if self.phase == 3:                                   # wait for the rename to settle
+            pending = self._jobs(RENAMED)
+            if not pending or self._settled(status) or waited > self.RENAME_TIMEOUT:
+                for j in pending:
+                    j.step = DONE
+                    j.detail = STEP_TEXT[DONE]
+                self._finish()
+            return not self.finished
+        return False
+
+    def _finish(self):
+        self.phase = 4
+        self.finished = True
+        if not self.session.parked():
+            shutil.rmtree(self.session.root, ignore_errors=True)
+        else:
+            self.session.save()
+        self._event(f"Finished: {len(self.fixed)} fixed, {len(self.failed)} still failing")
+        _save_history(self)
+
+    def cancel(self):
+        """Stop and put every file back under its own name."""
+        if self.finished:
+            return
+        self.cancelled = True
+        restored, renamed = restore(self.session)
+        for j in self.jobs.values():
+            if j.step not in (DONE, FAILED):
+                j.step = FAILED
+                j.detail = "Cancelled, file put back"
+        self._event(f"Cancelled, put back {len(restored)} files")
+        self.phase = 4
+        self.finished = True
+        _save_history(self)
+
+    @property
+    def fixed(self) -> list[str]:
+        return [j.rel for j in self.jobs.values() if j.step == DONE]
+
+    @property
+    def failed(self) -> list[str]:
+        return [j.rel for j in self.jobs.values() if j.step == FAILED]
+
+    @property
+    def elapsed(self) -> float:
+        return time.time() - self.started
+
+
+HISTORY = REUPLOAD_DIR.parent / "repairs.json"
+
+
+def _save_history(engine: "RepairEngine"):
+    try:
+        data = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else []
+    except (OSError, ValueError):
+        data = []
+    data.insert(0, {"time": engine.started, "seconds": int(engine.elapsed), "fixed": engine.fixed,
+                    "failed": engine.failed, "skipped": engine.skipped, "cancelled": engine.cancelled})
+    del data[100:]
+    try:
+        HISTORY.parent.mkdir(parents=True, exist_ok=True)
+        HISTORY.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_history() -> list[dict]:
+    try:
+        return json.loads(HISTORY.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
