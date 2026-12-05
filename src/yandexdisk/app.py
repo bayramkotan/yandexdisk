@@ -64,12 +64,17 @@ class Context(QObject):
         self.daemon.use_service = lambda: self.service_state.installed and self.service_state.enabled
         self._svc_timer = QTimer(self)
         self._svc_timer.timeout.connect(self.refresh_service)
-        self._auto_tried: dict[str, float] = {}
+        self._auto_tried: dict[str, float] = self._load_auto_state()
+        self._auto_last_run = max(self._auto_tried.values(), default=0.0)
+        self._auto_streak = 0          # automatic runs in a row that did not clear the error
+        self._auto_paused = False
+        self._auto_running = False
         self.stuck: list = []
         self._stuck_checked = 0.0
         self._stuck_key = ""
         from .repair_runner import Repairer
         self.repairer = Repairer(self)
+        self.repairer.finished.connect(self._repair_finished)
         self.window = None
         self.tray = None
         self._new_this_sync: list[dict] = []
@@ -141,9 +146,48 @@ class Context(QObject):
         self._maybe_auto_repair(found)
 
     # ---------------------------------------------------------- auto repair
+    AUTO_GAP = 10 * 60          # at most one automatic repair every ten minutes
+    AUTO_MAX_STREAK = 2         # then stop and ask the user
+
+    def _load_auto_state(self) -> dict:
+        import json
+        from .settings import STATE_DIR
+        try:
+            data = json.loads((STATE_DIR / "autorepair.json").read_text(encoding="utf-8"))
+            return {k: float(v) for k, v in data.items()}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _save_auto_state(self):
+        import json
+        from .settings import STATE_DIR
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            (STATE_DIR / "autorepair.json").write_text(json.dumps(self._auto_tried), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _repair_finished(self, res: dict):
+        if not self._auto_running:
+            self._auto_streak = 0          # a manual repair resets the automatic one
+            self._auto_paused = False
+            return
+        self._auto_running = False
+        if res.get("still"):
+            self._auto_streak += 1
+        else:
+            self._auto_streak = 0
+        if self._auto_streak >= self.AUTO_MAX_STREAK:
+            self._auto_paused = True
+            self.log("warn", "Automatic repair paused: two automatic repairs in a row did not clear the error")
+            self.notify("Yandex Disk", "Automatic repair is paused because the same files keep failing. "
+                                       "Open Stuck files to look at them.", "warn", force=True)
+
     def _maybe_auto_repair(self, found: list):
         s = self.settings
-        if not s["auto_repair"] or not found or self.repairer.running:
+        if not s["auto_repair"] or not found or self.repairer.running or self._auto_paused:
+            return
+        if time.time() - self._auto_last_run < self.AUTO_GAP:
             return
         st = self.daemon.status
         if st.state != S.ERROR or not st.running:
@@ -158,12 +202,16 @@ class Context(QObject):
             return
         for p in picks:
             self._auto_tried[p] = now
+        self._auto_last_run = now
+        self._auto_running = True
+        self._save_auto_state()
         self.log("info", f"Automatic repair: re-uploading {len(picks)} stuck files")
         if s["auto_repair_notify"]:
             self.notify("Yandex Disk", f"Re-uploading {len(picks)} stuck file{'s' if len(picks) != 1 else ''} "
                                        "automatically.")
         err = self.repairer.start(picks)
         if err:
+            self._auto_running = False
             self.log("warn", f"Automatic repair did not start: {err}")
 
     # -------------------------------------------------------------- service
@@ -184,8 +232,31 @@ class Context(QObject):
         old = self.service_state
         self.service_state = service.state()
         n = self.service_state
+        self._service_watchdog(n)
         if (old.active, old.enabled, old.installed, old.linger) != (n.active, n.enabled, n.installed, n.linger):
             self.serviceChanged.emit(n)
+
+    def _service_watchdog(self, n):
+        """If the service keeps failing, never leave the computer without sync:
+        switch the service off and start the daemon the normal way."""
+        failing = n.installed and n.enabled and (n.active == "failed" or n.sub == "auto-restart")
+        now = time.time()
+        if not failing:
+            self._svc_failing_since = 0.0
+            return
+        if not getattr(self, "_svc_failing_since", 0.0):
+            self._svc_failing_since = now
+            return
+        if now - self._svc_failing_since < 60:
+            return
+        self._svc_failing_since = 0.0
+        why = service.last_error() or "it keeps exiting"
+        self.log("error", f"The background service could not start ({why}); switched it off and "
+                          "started the daemon the normal way")
+        service.disable(now=True)
+        self.daemon.start()
+        self.notify("Yandex Disk", f"The background service could not start: {why}. "
+                                   "Sync was started the normal way instead.", "warn", force=True)
 
     def set_service(self, on: bool) -> str:
         """Run the daemon under systemd (on) or from this app (off). Returns an error text or ''."""
@@ -201,7 +272,15 @@ class Context(QObject):
                 subprocess.run([binary, "stop"], capture_output=True, timeout=30,
                                env=dict(os.environ, LC_ALL="C"))
             cfg = os.path.expanduser(self.settings["config_path"])
-            ok, out = service.install(binary, cfg if os.path.isfile(cfg) else "")
+            cfg = cfg if os.path.isfile(cfg) else ""
+            self.log("info", "Testing the service command in the foreground before enabling it")
+            ok, out = service.preflight(binary, cfg)
+            if not ok:
+                self.log("error", f"Service test failed: {out}")
+                QTimer.singleShot(500, lambda: self.daemon.start())
+                return ("The daemon does not start with the service command, so the service was not "
+                        f"enabled. The daemon said: {out}")
+            ok, out = service.install(binary, cfg)
             if not ok:
                 return out
             ok, out = service.enable(now=True)
@@ -275,6 +354,8 @@ class Context(QObject):
     def _on_state(self, old: str, new: str):
         self.log("info", f"State: {S.STATE_TITLES.get(old, old)} → {S.STATE_TITLES.get(new, new)}")
         s = self.settings
+        if self.repairer.running:
+            return          # a repair moves files and restarts the daemon on purpose; stay quiet
         if new == S.IDLE and old in (S.BUSY, S.INDEX):
             items = self._new_this_sync
             if s["notify_new_files"] and items:

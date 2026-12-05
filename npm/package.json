@@ -1,6 +1,6 @@
 {
   "name": "yandexdisk-js",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "description": "System tray control center for the Yandex Disk console client on Linux",
   "keywords": ["yandex", "yandex-disk", "cloud", "sync", "tray", "linux"],
   "homepage": "https://github.com/bayramkotan/yandexdisk",

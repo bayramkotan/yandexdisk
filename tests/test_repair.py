@@ -25,7 +25,8 @@ def test_status_path_line():
 def test_find_stuck(tmp_path):
     (tmp_path / "Docs").mkdir()
     (tmp_path / "Docs" / "a.md").write_text("x")
-    found = repair.find_stuck(str(tmp_path), "Docs/a.md", "server failure", LOG)
+    found = repair.find_stuck(str(tmp_path), "Docs/a.md", "server failure", LOG,
+                              now=repair.parse_ts("61205-104700.000"))
     paths = [f.path for f in found]
     assert paths[0] == "Docs/a.md" and found[0].current and found[0].http == "500"
     assert "GitHub_Handoff_Files/isnady/isnady_Handoff.md" in paths
@@ -105,3 +106,22 @@ def test_engine_cancel_puts_back(tmp_path, monkeypatch):
     eng.cancel()
     assert (disk / "Docs" / "a.md").read_text() == "handoff v2"
     assert eng.finished and eng.cancelled
+
+
+def test_stale_and_repaired_are_not_stuck(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "HISTORY", tmp_path / "repairs.json")
+    (tmp_path / "Docs").mkdir()
+    (tmp_path / "Docs" / "a.md").write_text("x")
+    late = repair.parse_ts("61205-104628.451")
+    # an hour later nothing new happened: history, not stuck
+    assert repair.find_stuck(str(tmp_path), "", "", LOG, now=late + 3600) == []
+    # a MOVE 201 after the failure clears it
+    moved = LOG + ['61205-104700.000 MOVE "Docs/a.reupload-1.md" "Docs/a.md" 201']
+    paths = [f.path for f in repair.find_stuck(str(tmp_path), "", "", moved, now=late + 60)]
+    assert "Docs/a.md" not in paths
+    # a recorded repair after the failure clears it too
+    import json
+    (tmp_path / "repairs.json").write_text(json.dumps([{"time": late + 10, "seconds": 5, "fixed": ["Docs/a.md"],
+                                                        "failed": [], "skipped": [], "cancelled": False}]))
+    paths = [f.path for f in repair.find_stuck(str(tmp_path), "", "", LOG, now=late + 60)]
+    assert "Docs/a.md" not in paths

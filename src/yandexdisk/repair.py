@@ -30,6 +30,7 @@ _TS = r"(?P<ts>\d{5}-\d{6}\.\d{3})"
 _RE_CORE_ERROR = re.compile(_TS + r'\s+Core ERROR\s+\("(?P<msg>[^"]*)"\)\s+at\s+"(?P<path>[^"]+)"')
 _RE_PUT = re.compile(_TS + r'\s+PUT\s+"(?P<path>[^"]+)"\s+(?P<code>\d{3})\s*$')
 _RE_RETRY = re.compile(_TS + r'\s+REDUCE\s+"(?P<path>[^"]+)"\s+retry failed item')
+_RE_ANY_OK = re.compile(_TS + r'\s+\S+\s+.*"(?P<path>[^"]+)"\s+(?P<code>2\d\d)\s*$')
 
 
 def parse_ts(ts: str) -> float:
@@ -78,8 +79,23 @@ def read_log_tail(path: Path, limit: int = LOG_TAIL_BYTES) -> list[str]:
     return lines[1:] if size > limit else lines
 
 
+def _repaired_at() -> dict[str, float]:
+    """When each file was last fixed by a repair (end time)."""
+    out: dict[str, float] = {}
+    for h in load_history():
+        end = h.get("time", 0) + h.get("seconds", 0)
+        for p in h.get("fixed", []):
+            out[p] = max(out.get(p, 0.0), end)
+    return out
+
+
 def find_stuck(sync_dir: str, status_path: str = "", status_error: str = "",
-               log_lines: list[str] | None = None, max_age: float = 2 * 86400) -> list[StuckFile]:
+               log_lines: list[str] | None = None, max_age: float = 20 * 60,
+               now: float | None = None) -> list[StuckFile]:
+    """Files whose latest log entry is a failure. Failures older than max_age seconds
+    are ignored (the daemon retries every two minutes, so an old failure with nothing
+    after it is history, not a stuck file), and so are failures from before a repair
+    that fixed the file."""
     base = Path(sync_dir).expanduser()
     if log_lines is None:
         log_lines = read_log_tail(base / ".sync" / "core.log")
@@ -110,6 +126,11 @@ def find_stuck(sync_dir: str, status_path: str = "", status_error: str = "",
                 t.http = m["code"]
                 t.reason = t.reason or f"Server answered HTTP {m['code']}"
             continue
+        m = _RE_ANY_OK.search(line)
+        if m:
+            t = tracks.setdefault(m["path"], _Track())
+            t.ok_last = max(t.ok_last, parse_ts(m["ts"]))
+            continue
         m = _RE_RETRY.search(line)
         if m:
             t = tracks.setdefault(m["path"], _Track())
@@ -120,10 +141,14 @@ def find_stuck(sync_dir: str, status_path: str = "", status_error: str = "",
             t.reason = t.reason or "Waiting for a retry after a failed upload"
 
     out: dict[str, StuckFile] = {}
+    now = now or time.time()
+    repaired = _repaired_at()
     for p, t in tracks.items():
         if not t.fail_last or t.ok_last > t.fail_last:
             continue
-        if newest and newest - t.fail_last > max_age:
+        if now - t.fail_last > max_age:
+            continue
+        if repaired.get(p, 0) > t.fail_last:
             continue
         out[p] = StuckFile(path=p, reason=t.reason, http=t.http, first_seen=t.fail_first,
                            last_seen=t.fail_last, attempts=t.attempts, exists=(base / p).is_file())

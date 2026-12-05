@@ -285,7 +285,14 @@ def cmd_service(a) -> int:
             print("Stopping the daemon that is already running so systemd can take over")
             _daemon(["stop"], capture=True)
         cfg = os.path.expanduser(_settings()["config_path"])
-        ok, out = service.install(binary, cfg if os.path.isfile(cfg) else "")
+        cfg = cfg if os.path.isfile(cfg) else ""
+        print("Testing the service command in the foreground…")
+        ok, out = service.preflight(binary, cfg)
+        if not ok:
+            print(f"The daemon does not start with the service command: {out}\nThe service was not enabled.")
+            _daemon(["start", *_cfg_args()], capture=True)
+            return 1
+        ok, out = service.install(binary, cfg)
         print(("Installed " if ok else "Install failed: ") + out)
         if not ok:
             return 1

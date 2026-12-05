@@ -99,7 +99,9 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
 - **General** — start at login, run sync as a system service, desktop shortcuts (Yandex Disk folder,
   control center, service page), automatic repair of stuck files, start or stop sync with the app, tray
   click actions, check intervals, custom path to the daemon program.
-- **Background service** — runs the daemon as the systemd user service `yandexdisk-daemon.service`: starts
+- **Background service** — runs the daemon as the systemd user service `yandexdisk-daemon.service`
+  (every daemon option is passed on the command line, the command is test-run before the service is
+  enabled, and if the service keeps failing it is switched off and sync starts the normal way): starts
   with the system, restarts on failure, optional start at boot before login (linger), start/stop/restart,
   service log, and "one Yandex Disk at a time": shows other daemons and tray apps such as
   yandex-disk-indicator, quits them or stops them starting at login, and hands everything to the service.

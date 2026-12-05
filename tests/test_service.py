@@ -3,10 +3,25 @@ from pathlib import Path
 from yandexdisk import diagnostics, service, shortcuts, ydconfig
 
 
-def test_unit_text():
-    text = service.render_unit("/usr/bin/yandex-disk", "/home/u/.config/yandex-disk/config.cfg")
-    assert "ExecStart=/usr/bin/yandex-disk start --no-daemon --config=\"/home/u/.config/yandex-disk/config.cfg\"" in text
+def test_unit_text(tmp_path):
+    cfg = tmp_path / "config.cfg"
+    cfg.write_text('dir="/home/u/Yandex Disk"\nauth="/home/u/.config/yandex-disk/passwd"\n'
+                   'exclude-dirs="Books, Tools"\nproxy="no"\n')
+    text = service.render_unit("/usr/bin/yandex-disk", str(cfg))
+    line = next(ln for ln in text.splitlines() if ln.startswith("ExecStart="))
+    assert line.startswith("ExecStart=/usr/bin/yandex-disk start --no-daemon ")
+    assert '"--dir=/home/u/Yandex Disk"' in line          # dir is always passed, quoted when needed
+    assert "--auth=/home/u/.config/yandex-disk/passwd" in line
+    assert "--exclude-dirs=Books,Tools" in line and "--proxy=no" in line
     assert "Restart=on-failure" in text and "WantedBy=default.target" in text
+
+
+def test_preflight_catches_early_exit(tmp_path):
+    exe = tmp_path / "yandex-disk"
+    exe.write_text("#!/bin/sh\necho \"Error: option 'dir' is missing\"\nexit 1\n")
+    exe.chmod(0o755)
+    ok, out = service.preflight(str(exe), "", seconds=3)
+    assert not ok and "dir" in out
 
 
 def test_frontend_autostart_override(tmp_path, monkeypatch):
