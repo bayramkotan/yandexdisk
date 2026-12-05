@@ -92,7 +92,9 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
   old copies leave the server, uploaded fresh under temporary names the daemon has never seen, then given
   their own names back. Every step is confirmed from the daemon's log, the daemon is restarted when it
   sits in its two-minute retry delay, each file shows where it is, a repair can be cancelled at any
-  moment, and past repairs are listed. Nothing is deleted locally.
+  moment, and past repairs are listed. Nothing is deleted locally. Each file has its own Repair button,
+  "Repair all, one by one" handles one file at a time, and the selected file shows its whole conversation
+  with the server: what the daemon sent, which HTTP answer came back, retries and give-ups.
 - **Public links** — share files and folders, copy, open or remove links.
 - **General** — start at login, run sync as a system service, desktop shortcuts (Yandex Disk folder,
   control center, service page), automatic repair of stuck files, start or stop sync with the app, tray
@@ -107,6 +109,8 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
 - **Network** — system proxy, no proxy, or manual HTTP/HTTPS/SOCKS4/SOCKS5 proxy with login.
 - **Notifications** — sync finished, new files, errors, start/stop, link copied, do not disturb.
 - **Appearance** — light, dark or system theme; colored or monochrome tray icon.
+- **Daemon log** — the daemon's own core.log, live: every request to the server and the answer it got,
+  refusals in red, filter by file name, only problems, follow and pause.
 - **Diagnostics** — checks the daemon, config, token, folder, exclusions, duplicate daemons, network,
   inotify watch limit and free space, with a copyable fix for each problem.
 - **Commands and log** — buttons for every daemon command, a free command line, and a filterable log.
@@ -127,6 +131,8 @@ yandexdisk publish PATH       share and print the public link
 yandexdisk unpublish PATH
 yandexdisk repair             list files the server keeps refusing
 yandexdisk repair --all       repair all of them (or name the files; --no-restart keeps the daemon running)
+yandexdisk repair --one-by-one --all   repair the files one after another
+yandexdisk repair --log PATH  what the daemon sent and got back for one file
 yandexdisk repair --restore   put back files parked by an interrupted repair
 yandexdisk service install    run the daemon as a systemd user service (status, start, stop,
                               restart, disable, remove, logs, linger on|off)

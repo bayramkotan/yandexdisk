@@ -36,7 +36,7 @@ class StuckPage(Page):
         self.body.addWidget(self.leftover)
 
         from PySide6.QtWidgets import QCheckBox
-        self.cb_auto = QCheckBox("Re-upload stuck files automatically")
+        self.cb_auto = QCheckBox("Repair stuck files automatically")
         self.cb_auto.setChecked(bool(ctx.settings["auto_repair"]))
         self.cb_auto.toggled.connect(lambda v: ctx.settings.set("auto_repair", bool(v)))
         ctx.settingChanged.connect(lambda k, v: k == "auto_repair" and self.cb_auto.setChecked(bool(v)))
@@ -45,8 +45,11 @@ class StuckPage(Page):
         self.body.addLayout(row(self.cb_auto, b_more))
         self.summary = label("", "StatValue")
         self.body.addWidget(self.summary)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["File", "Problem", "Last failure", "Failures"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["File", "Problem", "Last failure", "Failures", ""])
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._menu)
+        self.table.itemSelectionChanged.connect(self._select)
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -54,23 +57,58 @@ class StuckPage(Page):
         self.table.setMinimumHeight(240)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for i in (1, 2, 3):
+        for i in (1, 2, 3, 4):
             hh.setSectionResizeMode(i, QHeaderView.ResizeToContents)
         hh.setHighlightSections(False)
         self.body.addWidget(self.table)
 
-        self.b_all = button("Re-upload all", "upload", "Primary")
+        self.b_all = button("Repair all", "upload", "Primary")
         self.b_all.clicked.connect(lambda: self._run(all_rows=True))
-        self.b_sel = button("Re-upload selected", "upload")
+        self.b_one = button("Repair all, one by one", "upload",
+                            tip="Repair the files one after another, so you see each result on its own")
+        self.b_one.clicked.connect(lambda: self._run(all_rows=True, one_by_one=True))
+        self.b_sel = button("Repair selected", "upload")
         self.b_sel.clicked.connect(lambda: self._run(all_rows=False))
         self.b_show = button("Show in folder", "folder")
         self.b_show.clicked.connect(self._show)
         self.b_refresh = button("Check again", "sync")
         self.b_refresh.clicked.connect(lambda: ctx.refresh_stuck(force=True))
-        self.body.addLayout(row(self.b_all, self.b_sel, self.b_show, None, self.b_refresh, stretch_last=True))
+        self.body.addLayout(row(self.b_all, self.b_one, self.b_sel, self.b_show, None, self.b_refresh,
+                                stretch_last=True))
+
         self.body.addWidget(label("Your files are never deleted. During the repair they wait in "
                                   f"{repair.REUPLOAD_DIR} and the old copies on Yandex Disk go to the Trash.",
                                   "Faint", wrap=True))
+        # what the daemon sent and what came back, for the selected file
+        fbox = self.section("Selected file",
+                            "Everything the daemon logged about this file: what it sent to the server and what "
+                            "came back. Updates live.")
+        self.f_title = label("Select a file above to see its conversation with the server.", "Muted", wrap=True,
+                             select=True)
+        fbox.addWidget(self.f_title)
+        self.conv = QTableWidget(0, 3)
+        self.conv.setHorizontalHeaderLabels(["Time", "What happened", "HTTP"])
+        self.conv.verticalHeader().hide()
+        self.conv.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.conv.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.conv.setShowGrid(False)
+        self.conv.setMinimumHeight(200)
+        ch = self.conv.horizontalHeader()
+        ch.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        ch.setSectionResizeMode(1, QHeaderView.Stretch)
+        ch.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        fbox.addWidget(self.conv)
+        self.b_f_repair = button("Repair this file", "upload", "Primary")
+        self.b_f_repair.clicked.connect(self._repair_selected_one)
+        self.b_f_raw = button("Copy raw log lines", "copy")
+        self.b_f_raw.clicked.connect(self._copy_raw)
+        self.b_f_open = button("Open", "file")
+        self.b_f_open.clicked.connect(lambda: getattr(self, "_conv_rel", "") and self.ctx.open_item(
+            os.path.join(self.ctx.sync_dir(), self._conv_rel)))
+        fbox.addLayout(row(self.b_f_repair, self.b_f_raw, self.b_f_open))
+        self._conv_events = []
+        self._conv_timer = QTimer(self)
+        self._conv_timer.timeout.connect(self._load_conversation)
 
         from PySide6.QtWidgets import QCheckBox, QPlainTextEdit
         opt = _check_setting(ctx, "repair_restart_daemon",
@@ -111,7 +149,11 @@ class StuckPage(Page):
         self.jobs.setHorizontalHeaderLabels(["File", "Where it is now"])
         self.jobs.verticalHeader().hide()
         self.jobs.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.jobs.setSelectionMode(QAbstractItemView.NoSelection)
+        self.jobs.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.jobs.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.jobs.setWordWrap(True)
+        self.jobs.setToolTip("Click a file to see its conversation with the server")
+        self.jobs.itemClicked.connect(lambda it: self._show_rel(self.jobs.item(it.row(), 0).data(Qt.UserRole)))
         self.jobs.setShowGrid(False)
         self.jobs.setMinimumHeight(150)
         jh = self.jobs.horizontalHeader()
@@ -179,12 +221,19 @@ class StuckPage(Page):
                 when.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(sf.last_seen)))
             self.table.setItem(r, 2, when)
             self.table.setItem(r, 3, QTableWidgetItem(str(sf.attempts or "—")))
+            rb = button("Repair", "upload")
+            rb.setMinimumWidth(96)
+            self.table.setRowHeight(r, 38)
+            rb.setEnabled(sf.exists and not self.ctx.repairer.running)
+            rb.setToolTip("Repair only this file" if sf.exists else "Not on this computer")
+            rb.clicked.connect(lambda _=False, p=sf.path: self._start([p]))
+            self.table.setCellWidget(r, 4, rb)
         if stuck:
             self.summary.setText(f"{len(stuck)} file{'' if len(stuck) == 1 else 's'} can't upload")
         else:
             self.summary.setText("No stuck files. Everything the daemon tried to upload went through.")
         busy = self.ctx.repairer.running
-        for b in (self.b_all, self.b_sel):
+        for b in (self.b_all, self.b_one, self.b_sel):
             b.setEnabled(bool(stuck) and not busy)
 
     def _selected(self) -> list[str]:
@@ -192,23 +241,113 @@ class StuckPage(Page):
         return [self.table.item(r, 0).data(Qt.UserRole) for r in rows]
 
     # --------------------------------------------------------------- actions
-    def _run(self, all_rows: bool):
-        paths = [sf.path for sf in self.ctx.stuck] if all_rows else self._selected()
+    def _run(self, all_rows: bool, one_by_one: bool = False):
+        paths = [sf.path for sf in self.ctx.stuck if sf.exists] if all_rows else self._selected()
         if not paths:
             return
+        if one_by_one:
+            return self._start(paths, one_by_one=True, ask=True)
         names = "\n".join(paths[:12]) + (f"\n… and {len(paths) - 12} more" if len(paths) > 12 else "")
-        if QMessageBox.question(self, "Re-upload files",
-                                f"Re-upload {len(paths)} files from scratch?\n\n{names}\n\n"
+        if QMessageBox.question(self, "Repair files",
+                                f"Repair {len(paths)} files?\n\n{names}\n\n"
                                 "They are moved out of the Yandex Disk folder for a moment and put back. "
                                 "The old copies on the server go to the Trash.") != QMessageBox.Yes:
             return
-        err = self.ctx.repairer.start(paths)
-        if err:
-            QMessageBox.warning(self, "Re-upload files", err)
+        self._start(paths)
+
+    def _start(self, paths: list[str], one_by_one: bool = False, ask: bool = False):
+        if ask and QMessageBox.question(self, "Repair one by one",
+                                        f"Repair {len(paths)} files one after another?") != QMessageBox.Yes:
             return
-        for b in (self.b_all, self.b_sel):
+        err = self.ctx.repairer.start(paths, one_by_one=one_by_one)
+        if err:
+            QMessageBox.warning(self, "Repair", err)
+            return
+        for b in (self.b_all, self.b_one, self.b_sel):
             b.setEnabled(False)
+        self.reload()
         self._progress()
+
+    def _repair_selected_one(self):
+        sel = [getattr(self, "_conv_rel", "")] if getattr(self, "_conv_rel", "") else self._selected()
+        if sel:
+            self._start(sel[:1])
+
+    def _menu(self, pos):
+        sel = self._selected()
+        if not sel:
+            return
+        from PySide6.QtWidgets import QMenu
+        full = os.path.join(self.ctx.sync_dir(), sel[0])
+        m = QMenu(self)
+        m.addAction(icons.icon("upload"), "Repair this file", lambda: self._start(sel[:1]))
+        if len(sel) > 1:
+            m.addAction(icons.icon("upload"), f"Repair these {len(sel)} files", lambda: self._start(sel))
+            m.addAction(icons.icon("upload"), f"Repair these {len(sel)} one by one",
+                        lambda: self._start(sel, one_by_one=True))
+        m.addSeparator()
+        m.addAction(icons.icon("file"), "Open", lambda: self.ctx.open_item(full))
+        m.addAction(icons.icon("folder"), "Show in folder", lambda: self.ctx.reveal(full))
+        m.addAction(icons.icon("copy"), "Copy path", lambda: self.ctx.copy(full, "Path copied"))
+        m.addAction(icons.icon("log"), "Copy raw log lines", self._copy_raw)
+        m.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _show_rel(self, rel: str):
+        self._conv_rel = rel
+        self._conv_timer.start(3000)
+        self._load_conversation()
+
+    def _select(self):
+        sel = self._selected()
+        self._conv_rel = sel[0] if sel else ""
+        if sel:
+            self._conv_timer.start(3000)
+        else:
+            self._conv_timer.stop()
+        self._load_conversation()
+
+    def _load_conversation(self):
+        rel = getattr(self, "_conv_rel", "")
+        sel = [rel] if rel else []
+        if not sel or not self.isVisible():
+            if not sel:
+                self.f_title.setText("Select a file above to see its conversation with the server.")
+                self.conv.setRowCount(0)
+            return
+        rel = sel[0]
+        events = repair.file_history(self.ctx.sync_dir(), rel)
+        self._conv_events = events
+        sf = next((s for s in self.ctx.stuck if s.path == rel), None)
+        exists = os.path.exists(os.path.join(self.ctx.sync_dir(), rel))
+        bits = [rel, "on this computer" if exists else "not on this computer"]
+        if events:
+            bits.append(f"{len(events)} log lines")
+        self.f_title.setText("  —  ".join(bits))
+        colors = {"error": "#EE5A5E", "result": None, "retry": "#E0A526"}
+        self.conv.setRowCount(len(events))
+        for r, ev in enumerate(reversed(events)):
+            t = QTableWidgetItem(time.strftime("%H:%M:%S", time.localtime(ev.when)) if ev.when else "—")
+            t.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev.when)) if ev.when else "")
+            what = QTableWidgetItem(icons.icon({"request": "upload", "result": "check" if ev.code.startswith("2")
+                                                else "fail", "error": "fail", "retry": "restart"}.get(ev.kind, "info"),
+                                               {"result": "#2FB487" if ev.code.startswith("2") else "#EE5A5E"}.get(
+                                                   ev.kind, colors.get(ev.kind) or "#8D95A3")), ev.text)
+            what.setToolTip(ev.raw)
+            self.conv.setItem(r, 0, t)
+            self.conv.setItem(r, 1, what)
+            self.conv.setItem(r, 2, QTableWidgetItem(ev.code or ""))
+        if not events:
+            self.conv.setRowCount(1)
+            empty = QTableWidgetItem("The daemon's log has nothing about this file in its recent part.")
+            empty.setFlags(Qt.NoItemFlags)
+            self.conv.setItem(0, 1, empty)
+        self.b_f_repair.setEnabled(exists and not self.ctx.repairer.running)
+
+    def _copy_raw(self):
+        sel = [getattr(self, "_conv_rel", "")] if getattr(self, "_conv_rel", "") else self._selected()
+        if sel:
+            evs = repair.file_history(self.ctx.sync_dir(), sel[0])
+            self.ctx.copy("\n".join(e.raw for e in evs) or "(nothing in the log)", "Log lines copied")
 
     def _show(self):
         sel = self._selected()
@@ -254,7 +393,8 @@ class StuckPage(Page):
         for r, j in enumerate(jobs):
             it = QTableWidgetItem(icons.icon("check" if j.step == "done" else "fail" if j.step == "failed" else "sync",
                                              colors.get(j.step, "#8D95A3")), j.rel)
-            it.setToolTip("\n".join(j.seen) or j.rel)
+            it.setToolTip("\n".join(j.seen[-12:]) or j.rel)
+            it.setData(Qt.UserRole, j.rel)
             self.jobs.setItem(r, 0, it)
             d = QTableWidgetItem(j.detail)
             d.setToolTip("\n".join(j.seen) or j.detail)
@@ -264,8 +404,11 @@ class StuckPage(Page):
             self.events.setPlainText(text)
             self.events.verticalScrollBar().setValue(self.events.verticalScrollBar().maximum())
         busy = self.ctx.repairer.running
-        for b in (self.b_all, self.b_sel):
+        for b in (self.b_all, self.b_one, self.b_sel):
             b.setEnabled(bool(self.ctx.stuck) and not busy)
+        k, n = self.ctx.repairer.position
+        if running and n > 1:
+            self.elapsed.setText(self.elapsed.text() + f"  —  file {k} of {n}")
 
     def _copy_report(self):
         e = self.ctx.repairer.engine

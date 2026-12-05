@@ -16,18 +16,36 @@ class Repairer(QObject):
         super().__init__(parent)
         self.ctx = ctx
         self.engine: repair.RepairEngine | None = None
+        self.queue: list[str] = []
+        self.total = 0
+        self._agg = {"fixed": [], "still": [], "skipped": []}
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
 
     @property
     def running(self) -> bool:
-        return self.engine is not None and not self.engine.finished
+        return (self.engine is not None and not self.engine.finished) or bool(self.queue)
 
-    def start(self, rel_paths: list[str]) -> str:
+    @property
+    def position(self) -> tuple[int, int]:
+        """(file number being repaired, total) in one-by-one mode."""
+        return self.total - len(self.queue), self.total
+
+    def start(self, rel_paths: list[str], one_by_one: bool = False) -> str:
         if self.running:
             return "A repair is already running."
         if not self.ctx.daemon.status.running:
             return "Start sync first. The daemon has to be running to remove and upload the files."
+        self._agg = {"fixed": [], "still": [], "skipped": []}
+        if one_by_one and len(rel_paths) > 1:
+            self.queue = list(rel_paths[1:])
+            self.total = len(rel_paths)
+            rel_paths = rel_paths[:1]
+        else:
+            self.queue, self.total = [], len(rel_paths)
+        return self._run(rel_paths)
+
+    def _run(self, rel_paths: list[str]) -> str:
         d = self.ctx.daemon
         self.engine = repair.RepairEngine(
             self.ctx.sync_dir(), rel_paths, kick=lambda: d.sync(), restart=lambda: d.restart(),
@@ -35,6 +53,9 @@ class Repairer(QObject):
         self.ctx.log("info", f"Repair started for {len(self.engine.jobs)} files "
                              f"(parked in {self.engine.session.root})")
         if self.engine.finished:
+            if self.queue:
+                self._collect()
+                return self._run([self.queue.pop(0)])
             self._emit_done()
             return ""
         self._timer.start(TICK_MS)
@@ -43,6 +64,7 @@ class Repairer(QObject):
 
     def cancel(self):
         if self.running:
+            self.queue = []
             self.engine.cancel()
             self._timer.stop()
             self.ctx.log("warn", "Repair cancelled, files put back")
@@ -60,10 +82,24 @@ class Repairer(QObject):
         self.changed.emit()
         if not more:
             self._timer.stop()
+            if self.queue:
+                self._collect()
+                nxt = self.queue.pop(0)
+                self.ctx.log("info", f"Repair: next file {nxt}")
+                self._run([nxt])
+                return
             self._emit_done()
+
+    def _collect(self):
+        e = self.engine
+        self._agg["fixed"] += e.fixed
+        self._agg["still"] += e.failed
+        self._agg["skipped"] += e.skipped
 
     def _emit_done(self, warning: str = ""):
         e = self.engine
+        self._collect()
         self.changed.emit()
-        self.finished.emit({"fixed": e.fixed, "still": e.failed, "skipped": e.skipped, "renamed": [],
+        self.finished.emit({"fixed": self._agg["fixed"], "still": self._agg["still"],
+                            "skipped": self._agg["skipped"], "renamed": [],
                             "warning": warning, "seconds": int(e.elapsed)})

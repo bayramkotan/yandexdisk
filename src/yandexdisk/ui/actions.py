@@ -51,7 +51,7 @@ class ActionHub(QObject):
         c("open_folder", "Open Yandex Disk folder", "File", ctx.open_sync_folder, "folder", "Ctrl+O", "local files")
         c("open_web", "Open Yandex Disk on the web", "File",
           lambda: ctx.open_url("https://disk.yandex.com/client/disk"), "external", "Ctrl+Shift+O", "browser")
-        c("share_file", "Share a file…", "File", self._share_file, "upload", "Ctrl+Shift+L", "public link publish")
+        c("share_file", "Share a file…", "File", self._share_file, "upload", "Ctrl+Shift+U", "public link publish")
         c("share_folder", "Share a folder…", "File", self._share_folder, "folder", "", "public link publish")
         c("links", "Manage public links", "File", lambda: ctx.show_page("published"), "link", "", "unpublish")
         c("-", "", "File", None)
@@ -67,6 +67,8 @@ class ActionHub(QObject):
         c("restart", "Restart the daemon", "Sync", lambda: ctx.daemon.restart(), "restart", "Ctrl+Shift+R", "reload",
           enabled=lambda: ctx.daemon.status.running)
         c("-", "", "Sync", None)
+        c("fix_one", "Fix stuck files one by one", "Sync", lambda: self._fix_now(one_by_one=True), "upload", "",
+          "repair sequential each", enabled=lambda: bool(ctx.stuck) and not ctx.repairer.running)
         c("fix", "Fix stuck files", "Sync", self._fix_now, "upload", "Ctrl+R", "repair re-upload server failure error",
           enabled=lambda: bool(ctx.stuck) and not ctx.repairer.running)
         c("stuck_page", "Show stuck files", "Sync", lambda: ctx.show_page("stuck"), "warn", "", "repair")
@@ -115,6 +117,8 @@ class ActionHub(QObject):
           "diagnostics doctor health")
         c("copy_report", "Copy the diagnostics report", "Tools", self._copy_report, "copy", "", "doctor")
         c("-", "", "Tools", None)
+        c("daemon_log", "Daemon log (live)", "Tools", lambda: ctx.show_page("daemonlog"), "log", "Ctrl+Shift+L",
+          "core.log server requests answers http")
         c("console", "Commands and log", "Tools", lambda: ctx.show_page("console"), "log", "Ctrl+L", "terminal")
         c("run_cmd", "Run a daemon command…", "Tools", self._run_cmd, "play", "Ctrl+E", "console terminal cli")
         c("clear_log", "Clear the log", "Tools", self._clear_log, "trash", "Ctrl+Shift+Del", "delete erase")
@@ -232,7 +236,7 @@ class ActionHub(QObject):
         if p:
             self.ctx.publish_path(p)
 
-    def _fix_now(self):
+    def _fix_now(self, one_by_one: bool = False):
         ctx = self.ctx
         ctx.refresh_stuck(force=True)
         paths = [s.path for s in ctx.stuck if s.exists]
@@ -240,7 +244,7 @@ class ActionHub(QObject):
         if not paths:
             QMessageBox.information(self.win, "Fix stuck files", "No stuck files on this computer right now.")
             return
-        err = ctx.repairer.start(paths)
+        err = ctx.repairer.start(paths, one_by_one=one_by_one)
         if err:
             QMessageBox.warning(self.win, "Fix stuck files", err)
 

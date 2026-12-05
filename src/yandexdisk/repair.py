@@ -106,6 +106,7 @@ def find_stuck(sync_dir: str, status_path: str = "", status_error: str = "",
             elif m["code"][0] in "45":
                 t.fail_first = t.fail_first or ts
                 t.fail_last = ts
+                t.attempts += 1
                 t.http = m["code"]
                 t.reason = t.reason or f"Server answered HTTP {m['code']}"
             continue
@@ -389,8 +390,8 @@ class RepairEngine:
     def _scan(self, lines: list[str]):
         for line in lines:
             for j, name in self._match(line):
-                j.seen.append(line.strip()[-200:])
-                del j.seen[:-8]
+                j.seen.append(line.strip()[-240:])
+                del j.seen[:-60]
                 ok = _RE_OK.search(line)
                 bad = _RE_BAD.search(line) or ("Core ERROR" in line and f'"{name}"' in line)
                 if name == j.rel and j.step == PARKED and (_RE_GONE.search(line) or (ok and "PUT" not in line)):
@@ -574,3 +575,52 @@ def load_history() -> list[dict]:
         return json.loads(HISTORY.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
+
+
+# ------------------------------------------------------------ file history
+_RE_LINE = re.compile(r"^(?P<ts>\d{5}-\d{6}\.\d{3})\s+(?P<rest>.*)$")
+
+
+@dataclass
+class LogEvent:
+    when: float
+    kind: str        # request | result | error | retry | info
+    text: str
+    code: str = ""
+    raw: str = ""
+
+
+def file_history(sync_dir: str, rel: str, lines: list[str] | None = None, limit: int = 400) -> list[LogEvent]:
+    """Everything the daemon logged about one file: what it sent and what came back."""
+    base = Path(sync_dir).expanduser()
+    if lines is None:
+        lines = read_log_tail(base / ".sync" / "core.log")
+    needle = f'"{rel}"'
+    out: list[LogEvent] = []
+    for line in lines:
+        if needle not in line:
+            continue
+        m = _RE_LINE.match(line)
+        when = parse_ts(m["ts"]) if m else 0.0
+        rest = m["rest"] if m else line
+        code = ""
+        mc = re.search(r'"\s+(\d{3})\s*$', rest)
+        if mc:
+            code = mc.group(1)
+        if "Core ERROR" in rest:
+            kind, text = "error", "The daemon gave up: " + (re.search(r'\("([^"]*)"\)', rest) or [None, "error"])[1]
+        elif "retry failed item" in rest:
+            kind, text = "retry", "Queued for another try"
+        elif code:
+            verb = rest.split(" ", 1)[0]
+            kind = "result"
+            meaning = {"2": "accepted", "4": "rejected (client side)", "5": "server failure"}.get(code[0], "")
+            text = f"{verb} answered HTTP {code}" + (f" ({meaning})" if meaning else "")
+        elif "delta" in rest:
+            kind, text = "request", "Sending only the changes (delta upload)"
+        elif rest.startswith(("PUT", "GET", "DELETE", "MOVE", "MKCOL", "PROP")):
+            kind, text = "request", rest.replace(needle, "").strip()
+        else:
+            kind, text = "info", rest.replace(needle, "…").strip()
+        out.append(LogEvent(when, kind, text, code, rest))
+    return out[-limit:]

@@ -46,6 +46,7 @@ class Daemon(QObject):
         self._status_proc: QProcess | None = None
         self._running_cmds: set[QProcess] = set()
         self._pending_state: str | None = None
+        self._pending_since = 0.0
         self.use_service = lambda: False      # set by the app: True when systemd runs the daemon
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
@@ -82,7 +83,10 @@ class Daemon(QObject):
         proc.setProcessChannelMode(QProcess.MergedChannels)
 
         def done(code: int, _status=None, proc=proc):
-            out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip()
+            try:
+                out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip()
+            except RuntimeError:          # the app is quitting and Qt already deleted the process
+                return
             self._running_cmds.discard(proc)
             if user:
                 shown = "yandex-disk" if program is None else os.path.basename(program)
@@ -137,7 +141,8 @@ class Daemon(QObject):
         def cb(code: int, out: str):
             self._status_proc = None
             st = parse_status(out, code)
-            if self._pending_state == S.STARTING and st.state == S.STOPPED:
+            if (self._pending_state == S.STARTING and st.state == S.STOPPED
+                    and time.time() - self._pending_since < 45):
                 st.state = S.STARTING
             else:
                 self._pending_state = None
@@ -169,6 +174,7 @@ class Daemon(QObject):
     # --------------------------------------------------------------- commands
     def start(self, cb: Callback | None = None) -> None:
         self._pending_state = S.STARTING
+        self._pending_since = time.time()
         self._set_status(DaemonStatus(state=S.STARTING, path=self.status.path,
                                       total=self.status.total, used=self.status.used,
                                       available=self.status.available))
@@ -198,6 +204,7 @@ class Daemon(QObject):
     def restart(self, cb: Callback | None = None) -> None:
         if self.use_service():
             self._pending_state = S.STARTING
+            self._pending_since = time.time()
 
             def done(code, out):
                 QTimer.singleShot(1500, self.refresh)

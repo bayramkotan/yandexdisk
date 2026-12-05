@@ -10,6 +10,7 @@ from .pages.activity import ActivityPage, PublishedPage
 from .pages.overview import OverviewPage
 from .pages.stuck import StuckPage
 from .pages.service_page import ServicePage
+from .pages.daemonlog import DaemonLogPage
 from .pages.settings_pages import (AccountPage, AppearancePage, ExclusionsPage, FoldersPage, GeneralPage,
                                    NetworkPage, NotificationsPage)
 from .pages.tools import AboutPage, ConsolePage, DiagnosticsPage
@@ -20,7 +21,7 @@ GROUPS = [
     ("", [OverviewPage, ActivityPage, StuckPage, PublishedPage]),
     ("Settings", [GeneralPage, ServicePage, AccountPage, FoldersPage, ExclusionsPage, NetworkPage, NotificationsPage,
                   AppearancePage]),
-    ("Help", [DiagnosticsPage, ConsolePage, AboutPage]),
+    ("Help", [DiagnosticsPage, DaemonLogPage, ConsolePage, AboutPage]),
 ]
 
 PAGE_KEYS = [cls.key for _, classes in GROUPS for cls in classes]

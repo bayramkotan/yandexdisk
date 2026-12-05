@@ -12,7 +12,7 @@ from . import __version__
 
 VERSION_FLAGS = {"-v", "-V", "--version", "--Version", "-version", "--VERSION", "version"}
 
-PAGES = ["overview", "activity", "stuck", "published", "general", "service", "account", "folders", "exclusions", "network",
+PAGES = ["overview", "activity", "stuck", "published", "general", "service", "daemonlog", "account", "folders", "exclusions", "network",
          "notifications", "appearance", "diagnostics", "console", "about"]
 
 
@@ -182,6 +182,7 @@ def _status_now():
 
 
 def cmd_repair(a) -> int:
+    import time
     from . import repair, ydconfig
     if a.restore:
         sessions = repair.load_sessions()
@@ -194,6 +195,16 @@ def cmd_repair(a) -> int:
                   (f" ({len(renamed)} with a '(restored …)' suffix)" if renamed else ""))
         return 0
     st = _status_now()
+    if a.log:
+        sync_dir = st.path or os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
+        evs = repair.file_history(sync_dir, a.log)
+        if not evs:
+            print(f"The recent daemon log has nothing about {a.log}")
+            return 1
+        for e in evs:
+            t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.when)) if e.when else "?"
+            print(f"{t}  {e.kind:7}  {e.text}")
+        return 0
     sync_dir = st.path or os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
     stuck = repair.find_stuck(sync_dir, st.error_path, st.errors[-1] if st.errors else "")
     if st.state == "idle" and not st.error_path:
@@ -212,32 +223,38 @@ def cmd_repair(a) -> int:
     if not st.running:
         print("Sync is stopped. Start it first: yandexdisk start")
         return 1
-    import time
 
     def restart():
         _daemon(["stop"], capture=True)
         time.sleep(2)
         _daemon(["start", *_cfg_args()], capture=True)
 
-    eng = repair.RepairEngine(sync_dir, targets, kick=lambda: _daemon(["sync"], capture=True),
-                              restart=restart, restart_when_stuck=not a.no_restart)
-    shown = 0
-    try:
-        while True:
-            for line in eng.events[shown:]:
-                print(line, flush=True)
-            shown = len(eng.events)
-            if not eng.tick(_status_now()):
-                break
-            time.sleep(3)
-    except KeyboardInterrupt:
-        print("\nInterrupted, putting the files back")
-        eng.cancel()
-    for line in eng.events[shown:]:
-        print(line)
-    for j in eng.jobs.values():
-        print(f"  {'ok  ' if j.step == 'done' else 'FAIL'}  {j.rel}  {j.detail}")
-    return 1 if eng.failed else 0
+    batches = [[t] for t in targets] if a.one_by_one else [targets]
+    failed = 0
+    for n, batch in enumerate(batches, 1):
+        if len(batches) > 1:
+            print(f"\n[{n}/{len(batches)}] {batch[0]}")
+        eng = repair.RepairEngine(sync_dir, batch, kick=lambda: _daemon(["sync"], capture=True),
+                                  restart=restart, restart_when_stuck=not a.no_restart)
+        shown = 0
+        try:
+            while True:
+                for line in eng.events[shown:]:
+                    print(line, flush=True)
+                shown = len(eng.events)
+                if not eng.tick(_status_now()):
+                    break
+                time.sleep(3)
+        except KeyboardInterrupt:
+            print("\nInterrupted, putting the files back")
+            eng.cancel()
+            return 130
+        for line in eng.events[shown:]:
+            print(line)
+        for j in eng.jobs.values():
+            print(f"  {'ok  ' if j.step == 'done' else 'FAIL'}  {j.rel}  {j.detail}")
+        failed += len(eng.failed)
+    return 1 if failed else 0
 
 
 def cmd_service(a) -> int:
@@ -362,6 +379,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="re-upload every stuck file")
     p.add_argument("--restore", action="store_true", help="put back files parked by an unfinished repair")
     p.add_argument("--no-restart", action="store_true", help="never restart the daemon to skip its retry delay")
+    p.add_argument("--one-by-one", action="store_true", help="repair the files one after another")
+    p.add_argument("--log", metavar="PATH", help="show what the daemon sent and got back for one file")
     p.set_defaults(func=cmd_repair)
     p = sub.add_parser("service", help="run the daemon as a systemd user service")
     p.add_argument("action", choices=["status", "install", "enable", "disable", "remove", "start", "stop",
