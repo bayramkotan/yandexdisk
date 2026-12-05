@@ -20,6 +20,13 @@ def _check(ctx, key: str, text: str, hint: str = "") -> QCheckBox:
     cb = QCheckBox(text)
     cb.setChecked(bool(ctx.settings[key]))
     cb.toggled.connect(lambda v: ctx.settings.set(key, bool(v)))
+
+    def follow(k, v, cb=cb):
+        if k == key and cb.isChecked() != bool(v):
+            cb.blockSignals(True)
+            cb.setChecked(bool(v))
+            cb.blockSignals(False)
+    ctx.settingChanged.connect(follow)
     if hint:
         cb.setToolTip(hint)
     return cb
@@ -172,6 +179,7 @@ class GeneralPage(Page):
         s.addLayout(f)
 
         ctx.serviceChanged.connect(lambda _s: self.on_show())
+        ctx.settingChanged.connect(lambda k, _v: k in ("shortcuts", "autostart") and self.on_show())
         s = self.section("Daemon program", "Leave empty to use yandex-disk from your PATH.")
         self.binary = QLineEdit(ctx.settings["binary"])
         self.binary.setPlaceholderText(find_binary("") or "yandex-disk not found on PATH")
@@ -191,6 +199,7 @@ class GeneralPage(Page):
         self.cb_daemon.setEnabled(not (st.installed and st.enabled))
         for k, cb in self.sc.items():
             cb.setChecked(shortcuts.exists(k))
+        self.cb_autostart.setChecked(autostart.is_enabled())
 
     def _service(self, on: bool):
         err = self.ctx.set_service(on)

@@ -205,13 +205,7 @@ class ServicePage(Page):
                                 "stops any other daemon and runs the Yandex Disk service instead. Continue?") \
                 != QMessageBox.Yes:
             return
-        daemons, frontends = diagnostics.scan_processes()
-        service.quit_frontends([p for p, _ in frontends])
-        for path, active in service.frontend_autostarts():
-            if active:
-                service.disable_frontend_autostart(path)
-        err = self.ctx.set_service(True)
+        err = self.ctx.take_over()
         if err:
             QMessageBox.warning(self, "Background service", err)
-        self.ctx.log("info", "The service now runs the Yandex Disk daemon")
         self.on_show()

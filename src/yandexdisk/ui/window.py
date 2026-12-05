@@ -13,7 +13,8 @@ from .pages.service_page import ServicePage
 from .pages.settings_pages import (AccountPage, AppearancePage, ExclusionsPage, FoldersPage, GeneralPage,
                                    NetworkPage, NotificationsPage)
 from .pages.tools import AboutPage, ConsolePage, DiagnosticsPage
-from .widgets import StatusDot, label
+from .actions import ActionHub
+from .widgets import StatusDot, button, label
 
 GROUPS = [
     ("", [OverviewPage, ActivityPage, StuckPage, PublishedPage]),
@@ -66,6 +67,13 @@ class ControlCenter(QMainWindow):
         bt.addLayout(st)
         brand.addLayout(bt, 1)
         sv.addLayout(brand)
+        self.search_btn = button("Search    Ctrl+K", "search", tip="Find any command or setting")
+        self.search_btn.setObjectName("SideSearch")
+        self.search_btn.clicked.connect(self.open_palette)
+        sb = QHBoxLayout()
+        sb.setContentsMargins(14, 0, 14, 10)
+        sb.addWidget(self.search_btn)
+        sv.addLayout(sb)
 
         self.nav = QListWidget()
         self.nav.setIconSize(QSize(18, 18))
@@ -99,6 +107,12 @@ class ControlCenter(QMainWindow):
         h.addWidget(side)
         h.addWidget(self.stack, 1)
 
+        self.hub = ActionHub(ctx, self)
+        self.hub.build_menubar(self.menuBar())
+        ctx.daemon.stateChanged.connect(lambda *_: self.hub.update_states())
+        ctx.serviceChanged.connect(lambda *_: self.hub.update_states())
+        ctx.stuckChanged.connect(lambda *_: self.hub.update_states())
+
         ctx.daemon.statusChanged.connect(self._status)
         ctx.themeChanged.connect(self._recolor)
         self._status(ctx.daemon.status)
@@ -108,6 +122,7 @@ class ControlCenter(QMainWindow):
         self.show_page(ctx.settings["last_page"] if ctx.settings["last_page"] in self.pages else "overview")
 
     def _recolor(self, c: dict):
+        self.search_btn.setIcon(icons.icon("search", c["muted"], 18))
         for key, row in self._rows.items():
             cls_icon = self.pages[key].icon_name
             self.nav.item(row).setIcon(icons.icon(cls_icon, c["muted"], 18))
@@ -129,6 +144,15 @@ class ControlCenter(QMainWindow):
             self.stack.setCurrentWidget(page)
             page.on_show()
             self.ctx.settings.set("last_page", key)
+
+    def open_palette(self):
+        from .palette import Palette
+        if not self.isVisible():
+            self.ctx.show_page(None)
+        Palette(self).exec()
+
+    def _recolor_menu(self):
+        self.hub.build_menubar(self.menuBar())
 
     def show_page(self, key: str):
         if key in self._rows:

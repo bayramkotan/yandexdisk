@@ -38,6 +38,7 @@ class StuckPage(Page):
         self.cb_auto = QCheckBox("Re-upload stuck files automatically")
         self.cb_auto.setChecked(bool(ctx.settings["auto_repair"]))
         self.cb_auto.toggled.connect(lambda v: ctx.settings.set("auto_repair", bool(v)))
+        ctx.settingChanged.connect(lambda k, v: k == "auto_repair" and self.cb_auto.setChecked(bool(v)))
         b_more = button("Repair settings", kind="Flat")
         b_more.clicked.connect(lambda: ctx.show_page("general"))
         self.body.addLayout(row(self.cb_auto, b_more))

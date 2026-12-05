@@ -124,6 +124,10 @@ QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QProgressBar {{ background: {c['raised']}; border: none; border-radius: 3px; max-height: 6px; text-align: center; }}
 QProgressBar::chunk {{ background: {c['accent']}; border-radius: 3px; }}
 
+QMenuBar {{ background: {c['bg']}; border-bottom: 1px solid {c['line']}; padding: 2px 6px; }}
+QMenuBar::item {{ background: transparent; padding: 5px 10px; border-radius: 5px; }}
+QMenuBar::item:selected {{ background: {c['sel']}; }}
+#SideSearch {{ text-align: left; color: {c['muted']}; background: {c['surface']}; padding: 7px 10px; }}
 QMenu {{ background: {c['surface']}; border: 1px solid {c['line']}; padding: 6px; }}
 QMenu::item {{ padding: 6px 22px 6px 10px; border-radius: 5px; }}
 QMenu::item:selected {{ background: {c['sel']}; }}

@@ -67,6 +67,23 @@ Left click opens the control center, middle click syncs now. Both are configurab
 
 ## The control center
 
+A menu bar (File, Sync, Service, Tools, Settings, Help) holds every command with a keyboard shortcut,
+and **Ctrl+K** opens a search box that finds any command or setting by a few letters — type
+"linger", "shortcut" or "clear log" and press Enter.
+
+| Shortcut | Command |
+|---|---|
+| Ctrl+K | Search actions and settings |
+| F5 | Sync now |
+| Ctrl+Shift+P | Start or stop sync |
+| Ctrl+R | Fix stuck files |
+| Ctrl+D | Check for problems |
+| Ctrl+L / Ctrl+E | Commands and log / run a daemon command |
+| Ctrl+Shift+Del | Clear the log |
+| Ctrl+1 … Ctrl+8 | Settings pages |
+| Ctrl+O / Ctrl+Shift+O | Open the folder / open the web disk |
+| Ctrl+W / Ctrl+Q | Close the window / quit |
+
 - **Overview** — storage ring with live sync progress, numbers for used, free, trash and file size
   limit, start/stop, sync now, and the latest synced items.
 - **Activity** — every synced item the daemon reported, kept locally, with search and filters.

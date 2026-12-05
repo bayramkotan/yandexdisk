@@ -183,6 +183,7 @@ class ConsolePage(Page):
         self.view.setLineWrapMode(QPlainTextEdit.NoWrap)
         s.addWidget(self.view)
         ctx.logAdded.connect(self._append)
+        ctx.logCleared.connect(self.reload)
         self.reload()
 
     def run(self, text: str):
@@ -232,8 +233,7 @@ class ConsolePage(Page):
             self.view.appendPlainText(self._fmt(entry))
 
     def _clear(self):
-        self.ctx.logs.clear()
-        self.reload()
+        self.ctx.clear_log()
 
     def _save(self):
         p, _ = QFileDialog.getSaveFileName(self, "Save log", "yandexdisk-log.txt")

@@ -42,11 +42,14 @@ class Context(QObject):
     diagnosticsDone = Signal(int, int)
     stuckChanged = Signal(list)
     serviceChanged = Signal(object)
+    settingChanged = Signal(str, object)
+    logCleared = Signal()
 
     def __init__(self, app: QApplication):
         super().__init__()
         self.app = app
         self.settings = Settings()
+        self.settings.on_change = lambda k, v: self.settingChanged.emit(k, v)
         self.history = History(limit=int(self.settings["history_limit"]))
         self.published = Published()
         self.logs: list[tuple] = []
@@ -164,6 +167,19 @@ class Context(QObject):
             self.log("warn", f"Automatic repair did not start: {err}")
 
     # -------------------------------------------------------------- service
+    def take_over(self) -> str:
+        """Quit other Yandex Disk tray apps, stop them starting at login, and run the service."""
+        from .diagnostics import scan_processes
+        _daemons, frontends = scan_processes()
+        service.quit_frontends([p for p, _ in frontends])
+        for path, active in service.frontend_autostarts():
+            if active:
+                service.disable_frontend_autostart(path)
+        err = self.set_service(True)
+        if not err:
+            self.log("info", "The service now runs the Yandex Disk daemon")
+        return err
+
     def refresh_service(self):
         old = self.service_state
         self.service_state = service.state()
@@ -214,6 +230,17 @@ class Context(QObject):
         del self.logs[:-5000]
         getattr(self._file_log, {"warn": "warning"}.get(level, level), self._file_log.info)(msg)
         self.logAdded.emit(entry)
+
+    def clear_log(self):
+        self.logs.clear()
+        for h in self._file_log.handlers:
+            try:
+                h.flush()
+                h.stream.seek(0)
+                h.stream.truncate()
+            except (AttributeError, OSError, ValueError):
+                pass
+        self.logCleared.emit()
 
     # ----------------------------------------------------------- notifications
     def notify(self, title: str, msg: str, kind: str = "info", force: bool = False):

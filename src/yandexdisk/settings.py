@@ -79,10 +79,14 @@ class Settings:
     def get(self, key: str, default=None) -> Any:
         return self.data.get(key, default)
 
+    on_change = None        # callable(key, value), set by the app
+
     def set(self, key: str, value: Any) -> None:
         if self.data.get(key) != value:
             self.data[key] = value
             self.save()
+            if self.on_change:
+                self.on_change(key, value)
 
     def save(self) -> None:
         _write_json(self.path, self.data)

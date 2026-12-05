@@ -89,6 +89,7 @@ class Tray(QSystemTrayIcon):
         m.addSeparator()
 
         self._act(m, "Open control center", "window", lambda: ctx.show_page(None))
+        self._act(m, "Search actions and settings…", "search", lambda: ctx.window.open_palette())
         self._act(m, "About", "about", lambda: ctx.show_page("about"))
         qm = m.addMenu(self._ic("quit"), "Quit")
         self._act(qm, "Quit, keep syncing", "", lambda: ctx.quit(stop_daemon=False))
