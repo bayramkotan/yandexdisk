@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import os
+import time
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+                               QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from ... import icons, repair
+from ...repair_runner import STEPS
+from ..widgets import Page, StatusDot, ago, button, label, row
+
+
+class StuckPage(Page):
+    key = "stuck"
+    title = "Stuck files"
+    lead = ("Files the Yandex server keeps refusing. The daemon sends a changed file as a delta against the "
+            "copy on the server; when the server rejects it, sync stays in error. Re-uploading sends the "
+            "file again from scratch.")
+    icon_name = "warn"
+
+    def build(self):
+        ctx = self.ctx
+        # leftover parked files from an interrupted repair
+        self.leftover = QFrame()
+        self.leftover.setObjectName("BannerErr")
+        lh = QHBoxLayout(self.leftover)
+        lh.setContentsMargins(14, 10, 14, 10)
+        self.leftover_text = label("", wrap=True)
+        b_restore = button("Put them back", "restart")
+        b_restore.clicked.connect(self._restore_leftovers)
+        lh.addWidget(self.leftover_text, 1)
+        lh.addWidget(b_restore)
+        self.body.addWidget(self.leftover)
+
+        self.summary = label("", "StatValue")
+        self.body.addWidget(self.summary)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["File", "Problem", "Last failure", "Failures"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.setMinimumHeight(240)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for i in (1, 2, 3):
+            hh.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        hh.setHighlightSections(False)
+        self.body.addWidget(self.table)
+
+        self.b_all = button("Re-upload all", "upload", "Primary")
+        self.b_all.clicked.connect(lambda: self._run(all_rows=True))
+        self.b_sel = button("Re-upload selected", "upload")
+        self.b_sel.clicked.connect(lambda: self._run(all_rows=False))
+        self.b_show = button("Show in folder", "folder")
+        self.b_show.clicked.connect(self._show)
+        self.b_refresh = button("Check again", "sync")
+        self.b_refresh.clicked.connect(lambda: ctx.refresh_stuck(force=True))
+        self.body.addLayout(row(self.b_all, self.b_sel, self.b_show, None, self.b_refresh, stretch_last=True))
+        self.body.addWidget(label("Your files are never deleted. During the repair they wait in "
+                                  f"{repair.REUPLOAD_DIR} and the old copies on Yandex Disk go to the Trash.",
+                                  "Faint", wrap=True))
+
+        # progress of a running repair
+        box = self.section("Progress")
+        self.steps = []
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        for i, text in enumerate(STEPS):
+            dot = StatusDot(10)
+            dot.set_state("stopped")
+            lb = label(f"{i + 1}. {text}", "Muted")
+            grid.addWidget(dot, i, 0, Qt.AlignVCenter)
+            grid.addWidget(lb, i, 1)
+            self.steps.append((dot, lb))
+        grid.setColumnStretch(1, 1)
+        box.addLayout(grid)
+        self.detail = label("No repair is running.", "Faint", wrap=True, select=True)
+        box.addWidget(self.detail)
+
+        ctx.stuckChanged.connect(self.reload)
+        ctx.repairer.step.connect(self._step)
+        ctx.repairer.finished.connect(self._done)
+        self.reload(ctx.stuck)
+
+    # ------------------------------------------------------------------ data
+    def on_show(self):
+        self.ctx.refresh_stuck(force=True)
+
+    def reload(self, stuck=None):
+        stuck = self.ctx.stuck if stuck is None else stuck
+        sessions = repair.load_sessions()
+        if sessions and not self.ctx.repairer.running:
+            n = sum(len(s.parked()) for s in sessions)
+            self.leftover_text.setText(f"{n} files are still parked from an earlier repair that did not finish. "
+                                       "Put them back into your Yandex Disk folder.")
+            self.leftover.show()
+        else:
+            self.leftover.hide()
+        self.table.setRowCount(len(stuck))
+        for r, sf in enumerate(stuck):
+            name = QTableWidgetItem(icons.icon("warn" if sf.current else "file", "#E0A526" if sf.current else "#8D95A3"),
+                                    sf.path)
+            name.setData(Qt.UserRole, sf.path)
+            name.setToolTip(sf.path + ("" if sf.exists else "\nNot found on this computer"))
+            self.table.setItem(r, 0, name)
+            prob = sf.reason + (f" (HTTP {sf.http})" if sf.http and sf.http not in sf.reason else "")
+            self.table.setItem(r, 1, QTableWidgetItem(prob or "Upload failed"))
+            when = QTableWidgetItem(ago(sf.last_seen) if sf.last_seen else "—")
+            if sf.last_seen:
+                when.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(sf.last_seen)))
+            self.table.setItem(r, 2, when)
+            self.table.setItem(r, 3, QTableWidgetItem(str(sf.attempts or "—")))
+        if stuck:
+            self.summary.setText(f"{len(stuck)} file{'' if len(stuck) == 1 else 's'} can't upload")
+        else:
+            self.summary.setText("No stuck files. Everything the daemon tried to upload went through.")
+        busy = self.ctx.repairer.running
+        for b in (self.b_all, self.b_sel):
+            b.setEnabled(bool(stuck) and not busy)
+
+    def _selected(self) -> list[str]:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        return [self.table.item(r, 0).data(Qt.UserRole) for r in rows]
+
+    # --------------------------------------------------------------- actions
+    def _run(self, all_rows: bool):
+        paths = [sf.path for sf in self.ctx.stuck] if all_rows else self._selected()
+        if not paths:
+            return
+        names = "\n".join(paths[:12]) + (f"\n… and {len(paths) - 12} more" if len(paths) > 12 else "")
+        if QMessageBox.question(self, "Re-upload files",
+                                f"Re-upload {len(paths)} files from scratch?\n\n{names}\n\n"
+                                "They are moved out of the Yandex Disk folder for a moment and put back. "
+                                "The old copies on the server go to the Trash.") != QMessageBox.Yes:
+            return
+        err = self.ctx.repairer.start(paths)
+        if err:
+            QMessageBox.warning(self, "Re-upload files", err)
+            return
+        for b in (self.b_all, self.b_sel):
+            b.setEnabled(False)
+        self._step(0, "Moving files out")
+
+    def _show(self):
+        sel = self._selected()
+        if sel:
+            self.ctx.reveal(os.path.join(self.ctx.sync_dir(), sel[0]))
+
+    def _restore_leftovers(self):
+        restored, renamed = 0, 0
+        for s in repair.load_sessions():
+            r, n = repair.restore(s)
+            restored += len(r)
+            renamed += len(n)
+        msg = f"Put back {restored} files."
+        if renamed:
+            msg += f" {renamed} came back with a '(restored …)' suffix because a newer file had the same name."
+        self.ctx.log("info", msg)
+        QMessageBox.information(self, "Parked files", msg)
+        self.reload()
+
+    # -------------------------------------------------------------- progress
+    def _step(self, idx: int, detail: str):
+        for i, (dot, lb) in enumerate(self.steps):
+            if i < idx:
+                dot.set_state("idle")
+                lb.setObjectName("")
+            elif i == idx:
+                dot.set_state("busy")
+                lb.setObjectName("StatValue")
+            else:
+                dot.set_state("stopped")
+                lb.setObjectName("Muted")
+            lb.style().unpolish(lb)
+            lb.style().polish(lb)
+        self.detail.setText(detail)
+
+    def _done(self, res: dict):
+        fixed, still = res["fixed"], res["still"]
+        def n(k, word="file"):
+            return f"{k} {word}{'' if k == 1 else 's'}"
+        parts = []
+        if fixed:
+            parts.append(f"{n(len(fixed))} uploaded fresh.")
+        if still:
+            parts.append(f"{n(len(still))} still {'fails' if len(still) == 1 else 'fail'}: " + ", ".join(still[:5]))
+        if res.get("skipped"):
+            parts.append(f"{n(len(res['skipped']))} skipped because {'it is' if len(res['skipped']) == 1 else 'they are'} "
+                         "not on this computer.")
+        if res.get("renamed"):
+            parts.append(f"{n(len(res['renamed']))} came back with a '(restored …)' suffix.")
+        if res.get("warning"):
+            parts.append(res["warning"])
+        text = " ".join(parts) or "Nothing to do."
+        self.detail.setText(text)
+        self.ctx.notify("Stuck files", text, "warn" if still else "info", force=True)
+        self.ctx.refresh_stuck(force=True)

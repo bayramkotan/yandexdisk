@@ -12,7 +12,7 @@ from . import __version__
 
 VERSION_FLAGS = {"-v", "-V", "--version", "--Version", "-version", "--VERSION", "version"}
 
-PAGES = ["overview", "activity", "published", "general", "account", "folders", "exclusions", "network",
+PAGES = ["overview", "activity", "stuck", "published", "general", "account", "folders", "exclusions", "network",
          "notifications", "appearance", "diagnostics", "console", "about"]
 
 
@@ -175,6 +175,87 @@ def cmd_install_desktop(a) -> int:
     return 0
 
 
+def _status_now():
+    from .status import parse_status
+    code, out = _daemon(["status", *_cfg_args()], capture=True)
+    return parse_status(out, code)
+
+
+def _wait_ready(moved: list[str], label: str, timeout: float = 900) -> object:
+    import time
+    from .status import WORKING_STATES
+    start = time.time()
+    seen_work = False
+    while True:
+        time.sleep(5)
+        st = _status_now()
+        waited = time.time() - start
+        print(f"  {label}: {st.title.lower()}" + (f" ({st.progress_pct:.0f}%)" if st.progress_pct else ""),
+              flush=True)
+        if st.state in WORKING_STATES:
+            seen_work = True
+            continue
+        if waited < 15 and not seen_work:
+            continue
+        if st.state == "idle" or (st.state == "error" and st.error_path not in moved):
+            return st
+        if waited > timeout:
+            print(f"  {label}: timed out after {int(waited)} s")
+            return st
+
+
+def cmd_repair(a) -> int:
+    from . import repair, ydconfig
+    if a.restore:
+        sessions = repair.load_sessions()
+        if not sessions:
+            print("No parked files.")
+            return 0
+        for s in sessions:
+            restored, renamed = repair.restore(s)
+            print(f"Put back {len(restored)} files from {s.root}" +
+                  (f" ({len(renamed)} with a '(restored …)' suffix)" if renamed else ""))
+        return 0
+    st = _status_now()
+    sync_dir = st.path or os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
+    stuck = repair.find_stuck(sync_dir, st.error_path, st.errors[-1] if st.errors else "")
+    if st.state == "idle" and not st.error_path:
+        stuck = []
+    targets = a.paths or ([sf.path for sf in stuck] if a.all else [])
+    if not targets:
+        if not stuck:
+            print("No stuck files. Sync is " + st.title.lower() + ".")
+            return 0
+        print(f"{len(stuck)} stuck files:")
+        for sf in stuck:
+            mark = "*" if sf.current else " "
+            print(f" {mark} {sf.path}  [{sf.reason}{', HTTP ' + sf.http if sf.http else ''}]")
+        print("\nRe-upload them with:  yandexdisk repair --all")
+        return 1
+    if not st.running:
+        print("Sync is stopped. Start it first: yandexdisk start")
+        return 1
+    session = repair.new_session(sync_dir)
+    moved, skipped = repair.park(session, targets)
+    for p in skipped:
+        print(f"skip (not on this computer): {p}")
+    if not moved:
+        repair.restore(session)
+        return 1
+    print(f"1. Moved {len(moved)} files out to {session.root}")
+    _daemon(["sync"], capture=True)
+    print("2. Waiting for the daemon to remove the old copies")
+    _wait_ready(moved, "removing")
+    restored, renamed = repair.restore(session)
+    print(f"3. Moved {len(restored)} files back" + (f", {len(renamed)} renamed" if renamed else ""))
+    _daemon(["sync"], capture=True)
+    print("4. Waiting for the fresh upload")
+    st = _wait_ready(moved, "uploading")
+    still = [p for p in moved if p == st.error_path]
+    print(f"Done: {len(moved) - len(still)} fixed" + (f", still failing: {', '.join(still)}" if still else ""))
+    return 1 if still else 0
+
+
 def cmd_update(a) -> int:
     base = [sys.executable, "-m", "pip", "install", "--upgrade", "yandexdisk"]
     p = subprocess.run(base, capture_output=True, text=True)
@@ -223,6 +304,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_autostart)
     sub.add_parser("install-desktop", help="add Yandex Disk to the application menu").set_defaults(
         func=cmd_install_desktop)
+    p = sub.add_parser("repair", help="list stuck files, or re-upload them from scratch")
+    p.add_argument("paths", nargs="*", help="files to re-upload, relative to the Yandex Disk folder")
+    p.add_argument("--all", action="store_true", help="re-upload every stuck file")
+    p.add_argument("--restore", action="store_true", help="put back files parked by an unfinished repair")
+    p.set_defaults(func=cmd_repair)
     sub.add_parser("update", help="upgrade yandexdisk from PyPI").set_defaults(func=cmd_update)
     return ap
 

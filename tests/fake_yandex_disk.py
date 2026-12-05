@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 STATE = Path(os.environ.get("FAKE_YD_STATE", "/tmp/fake_yd_state"))
+DIR = os.environ.get("FAKE_YD_DIR", "/home/user/Yandex.Disk")
 
 
 def state() -> str:
@@ -34,7 +35,8 @@ def main(argv):
         print("Daemon stopped.")
         return 0
     if cmd == "sync":
-        STATE.write_text("busy")
+        if state() in ("idle", "busy"):
+            STATE.write_text("busy_once")
         return 0
     if cmd == "publish":
         print(f"Public link to {argv[-1]}: https://disk.yandex.com/d/FakeLink123")
@@ -48,14 +50,23 @@ def main(argv):
         return 0
     if cmd == "status":
         s = state()
+        stuck_file = Path(DIR) / "Docs" / "a.md"
+        if s == "stuck" and not stuck_file.exists():
+            STATE.write_text("idle")
+            s = "idle"
+        if s == "busy_once":
+            STATE.write_text("idle")
+            s = "busy"
         if s == "stopped":
             print("Error: daemon not started")
             return 1
-        lines = [f"Synchronization core status: {s}"]
+        lines = [f"Synchronization core status: {'error' if s == 'stuck' else s}"]
+        if s == "stuck":
+            lines += ["Error: server failure", "Path: 'Docs/a.md'"]
         if s == "busy":
             lines.append("Sync progress: 12.5 MB/ 50 MB (25 %)")
         lines += [
-            "Path to Yandex.Disk directory: '/home/user/Yandex.Disk'",
+            f"Path to Yandex.Disk directory: '{DIR}'",
             "\tTotal: 1 TB",
             "\tUsed: 412.38 GB",
             "\tAvailable: 611.62 GB",

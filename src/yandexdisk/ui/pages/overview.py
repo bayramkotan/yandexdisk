@@ -106,6 +106,7 @@ class OverviewPage(Page):
         ctx.daemon.statusChanged.connect(self.update_status)
         ctx.historyChanged.connect(self.update_recent)
         ctx.themeChanged.connect(self.ring.set_colors)
+        ctx.stuckChanged.connect(lambda _l: self.update_status(ctx.daemon.status))
         self.ring.set_colors(ctx.colors)
         self.update_status(ctx.daemon.status)
         self.update_recent()
@@ -116,6 +117,8 @@ class OverviewPage(Page):
             self.ctx.copy(diagnostics.install_hint(), "Install command copied")
         elif act == "login":
             self.ctx.login()
+        elif act == "stuck":
+            self.ctx.show_page("stuck")
         else:
             self.ctx.show_page("diagnostics")
 
@@ -126,6 +129,8 @@ class OverviewPage(Page):
         if st.state == S.BUSY and st.progress_total:
             desc = (f"Transferring {format_size(st.progress_done)} of {format_size(st.progress_total)}"
                     f" ({st.progress_pct or 0:.0f}%).")
+        if st.state == S.ERROR and self.ctx.stuck:
+            desc = "Sync is held up by files the Yandex server refuses. Fix stuck files re-uploads them from scratch."
         self.state_desc.setText(desc)
         for key in ("used", "available", "total", "trash", "max_file"):
             self.stats[key].setText(format_size(getattr(st, key)))
@@ -147,8 +152,15 @@ class OverviewPage(Page):
         elif not self.ctx.signed_in():
             problem = ("You are not signed in to Yandex. Sign in so the daemon can sync your files.",
                        "Sign in", "login")
+        elif self.ctx.stuck:
+            n = len(self.ctx.stuck)
+            first = self.ctx.stuck[0].path
+            problem = (f"{n} file{'s' if n > 1 else ''} can't upload. The server rejects "
+                       f"{'their' if n > 1 else 'its'} update ({'; '.join(st.errors) or 'server failure'}): {first}"
+                       + (f" and {n - 1} more" if n > 1 else ""), "Fix stuck files", "stuck")
         elif st.errors:
-            problem = ("The daemon reports: " + "; ".join(st.errors), "Open diagnostics", "diag")
+            problem = ("The daemon reports: " + "; ".join(st.errors)
+                       + (f" at {st.error_path}" if st.error_path else ""), "Open diagnostics", "diag")
         if problem:
             self.banner_text.setText(problem[0])
             self.banner_btn.setText(problem[1])

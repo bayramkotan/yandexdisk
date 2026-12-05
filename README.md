@@ -56,6 +56,7 @@ KDE Plasma, XFCE, Cinnamon, MATE, Budgie and most tiling bar setups work out of 
 | Open Yandex Disk folder / Open on the web | Local folder or disk.yandex.com |
 | Recently synced | Last synced items; each opens, shows in folder, copies a public link or the path |
 | Public links | Share a file or folder, copy recent links, manage links |
+| Fix stuck files (N) | Shown when files can't upload; opens Stuck files |
 | Check for problems | Runs Diagnostics |
 | Commands and log | Every daemon command plus the full log |
 | Settings | Jumps straight to any settings page |
@@ -69,6 +70,9 @@ Left click opens the control center, middle click syncs now. Both are configurab
 - **Overview** — storage ring with live sync progress, numbers for used, free, trash and file size
   limit, start/stop, sync now, and the latest synced items.
 - **Activity** — every synced item the daemon reported, kept locally, with search and filters.
+- **Stuck files** — files the Yandex server keeps refusing (HTTP 5xx on a delta upload, "server failure"),
+  found in the daemon's own log, with one-click re-upload from scratch: the files are parked outside the
+  folder, the daemon removes the old copies, the files go back and upload fresh. Nothing is deleted locally.
 - **Public links** — share files and folders, copy, open or remove links.
 - **General** — start at login, start or stop sync with the app, tray click actions, check intervals,
   custom path to the daemon program.
@@ -96,6 +100,9 @@ yandexdisk status [--json]    daemon status
 yandexdisk start | stop | restart | sync
 yandexdisk publish PATH       share and print the public link
 yandexdisk unpublish PATH
+yandexdisk repair             list files the server keeps refusing
+yandexdisk repair --all       re-upload all of them from scratch (or name the files)
+yandexdisk repair --restore   put back files parked by an interrupted repair
 yandexdisk login              sign in from the terminal
 yandexdisk doctor             diagnostics report
 yandexdisk open | web         open the folder or the web disk

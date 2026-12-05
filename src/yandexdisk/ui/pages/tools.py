@@ -87,6 +87,7 @@ class DiagnosticsPage(Page):
             if chk.action:
                 text = {"login": "Sign in", "open_folders": "Open folder settings", "start": "Start sync",
                         "open_network": "Open network settings", "open_exclusions": "Open exclusions",
+                        "open_stuck": "Fix stuck files",
                         "install": "How to install"}.get(chk.action, "Fix")
                 b = button(text)
                 b.clicked.connect(lambda _=False, a=chk.action: self._action(a))
@@ -117,6 +118,8 @@ class DiagnosticsPage(Page):
             ctx.show_page("network")
         elif a == "open_exclusions":
             ctx.show_page("exclusions")
+        elif a == "open_stuck":
+            ctx.show_page("stuck")
         elif a == "install":
             ctx.open_url("https://yandex.com/support/disk-desktop-linux/")
 

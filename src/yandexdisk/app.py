@@ -13,7 +13,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
-from . import __version__, icons, theme, ydconfig
+from . import __version__, icons, repair, theme, ydconfig
 from . import status as S
 from .daemon import Daemon
 from .settings import LOG_FILE, History, Published, Settings
@@ -40,6 +40,7 @@ class Context(QObject):
     logAdded = Signal(tuple)
     accountChanged = Signal()
     diagnosticsDone = Signal(int, int)
+    stuckChanged = Signal(list)
 
     def __init__(self, app: QApplication):
         super().__init__()
@@ -55,6 +56,11 @@ class Context(QObject):
         self.daemon.statusChanged.connect(self._on_status)
         self.daemon.stateChanged.connect(self._on_state)
         self.daemon.commandFinished.connect(self._on_command)
+        self.stuck: list = []
+        self._stuck_checked = 0.0
+        self._stuck_key = ""
+        from .repair_runner import Repairer
+        self.repairer = Repairer(self)
         self.window = None
         self.tray = None
         self._new_this_sync: list[dict] = []
@@ -85,12 +91,43 @@ class Context(QObject):
                              "(GNOME) or use KDE, XFCE, Cinnamon. The control center stays open instead.")
             hidden = False
         self.log("info", f"yandexdisk {__version__} started")
+        QTimer.singleShot(4000, self._check_leftovers)
         self.daemon.start_polling()
         if self.settings["start_daemon_on_launch"]:
             QTimer.singleShot(1500, self._autostart_daemon)
         if not hidden or page:
             self.show_page(page)
         self.app.aboutToQuit.connect(self._about_to_quit)
+
+    def _check_leftovers(self):
+        sessions = repair.load_sessions()
+        if sessions:
+            n = sum(len(s.parked()) for s in sessions)
+            self.log("warn", f"{n} files are still parked from an unfinished re-upload")
+            self.notify("Yandex Disk", f"{n} files are still parked from an unfinished repair. "
+                                       "Open Stuck files to put them back.", "warn", force=True)
+
+    def refresh_stuck(self, force: bool = False):
+        st = self.daemon.status
+        now = time.time()
+        if not force and now - self._stuck_checked < 30:
+            return
+        self._stuck_checked = now
+        try:
+            found = repair.find_stuck(self.sync_dir(), st.error_path, st.errors[-1] if st.errors else "")
+        except OSError as e:
+            self.log("warn", f"Could not read the daemon log: {e}")
+            found = []
+        # while sync is healthy, only report files the daemon still names
+        if st.state == S.IDLE and not st.error_path:
+            found = []
+        key = "|".join(f.path for f in found)
+        self.stuck = found
+        if key != self._stuck_key:
+            self._stuck_key = key
+            if found:
+                self.log("warn", f"{len(found)} stuck files: " + ", ".join(f.path for f in found[:5]))
+        self.stuckChanged.emit(found)
 
     def _autostart_daemon(self):
         st = self.daemon.status.state
@@ -118,6 +155,10 @@ class Context(QObject):
 
     # --------------------------------------------------------------- daemon
     def _on_status(self, st: S.DaemonStatus):
+        if st.state == S.ERROR or st.error_path:
+            self.refresh_stuck(force=st.error_path not in self._stuck_key)
+        elif self.stuck and st.state == S.IDLE:
+            self.refresh_stuck(force=True)
         new = self.history.record(st.last_items)
         if new:
             self._new_this_sync += new
@@ -126,7 +167,8 @@ class Context(QObject):
             err = st.errors[-1]
             if err != self._last_error_notified:
                 self._last_error_notified = err
-                self.notify("Yandex Disk error", err, "error")
+                where = f"\n{st.error_path}" if st.error_path else ""
+                self.notify("Yandex Disk error", err + where, "error")
                 self.log("error", f"Daemon error: {err}")
         elif not st.errors:
             self._last_error_notified = ""

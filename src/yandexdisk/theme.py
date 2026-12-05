@@ -87,6 +87,7 @@ QPushButton:pressed {{ background: {c['raised']}; }}
 QPushButton:disabled {{ color: {c['faint']}; }}
 QPushButton:focus {{ border-color: {c['accent']}; }}
 QPushButton#Primary {{ background: {c['accent']}; color: {c['accent_text']}; border-color: {c['accent']}; font-weight: 600; }}
+QPushButton#Primary:disabled {{ background: {c['raised']}; color: {c['faint']}; border-color: {c['line']}; }}
 QPushButton#Primary:hover {{ background: {c['accent']}; border-color: {c['text']}; }}
 QPushButton#Danger {{ color: {c['err']}; }}
 QPushButton#Flat {{ background: transparent; border: none; color: {c['accent']}; padding: 4px 6px; }}

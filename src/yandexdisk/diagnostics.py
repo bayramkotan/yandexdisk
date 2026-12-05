@@ -61,6 +61,40 @@ def _run(args: list[str], timeout: float = 8) -> tuple[int, str]:
         return -1, str(e)
 
 
+FRONTENDS = ("yandex-disk-indicator", "yd-tools", "yandex-disk-gui")
+
+
+def scan_processes() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Real yandex-disk daemons (argv[0] is the program) and other tray front ends."""
+    daemons, frontends = [], []
+    uid = os.getuid()
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            if d.stat().st_uid != uid:
+                continue
+            argv = (d / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        args = [a.decode(errors="replace") for a in argv if a]
+        if not args:
+            continue
+        prog = os.path.basename(args[0])
+        if prog == "yandex-disk":
+            if len(args) > 1 and args[1] in ("status", "sync", "stop", "start", "publish", "unpublish",
+                                              "token", "--version", "-v", "-h", "--help"):
+                continue        # a short-lived command, not the daemon
+            daemons.append((int(d.name), " ".join(args)))
+        else:
+            for a in args[:2]:
+                base = os.path.basename(a)
+                if base in FRONTENDS:
+                    frontends.append((int(d.name), base))
+                    break
+    return daemons, frontends
+
+
 def run_checks(settings) -> list[Check]:
     checks: list[Check] = []
     binary = find_binary(settings["binary"])
@@ -117,6 +151,7 @@ def run_checks(settings) -> list[Check]:
                                 ", ".join(cfg.exclude_dirs)))
 
     # 6. daemon state
+    st = parse_status("", 0)
     if binary:
         args = [binary, "status"] + (["-c", str(cfg.path)] if cfg.exists else [])
         code, out = _run(args)
@@ -124,20 +159,33 @@ def run_checks(settings) -> list[Check]:
         if st.state == "stopped":
             checks.append(Check("daemon", "Sync is stopped", WARN, "The daemon is not running.", action="start"))
         elif st.errors:
-            checks.append(Check("daemon", "The daemon reports an error", FAIL, "; ".join(st.errors)))
+            where = f" at {st.error_path}" if st.error_path else ""
+            checks.append(Check("daemon", "The daemon reports an error", FAIL, "; ".join(st.errors) + where,
+                                action="open_stuck" if st.error_path else ""))
         else:
             checks.append(Check("daemon", f"Daemon running — {st.title.lower()}", OK, st.raw_state or st.state))
 
-    # 7. duplicate daemons
-    code, out = _run(["pgrep", "-c", "-u", str(os.getuid()), "-f", "yandex-disk"])
-    try:
-        count = int(out.splitlines()[0]) if out else 0
-    except ValueError:
-        count = 0
-    if count > 1:
-        checks.append(Check("dupes", f"{count} yandex-disk processes are running", WARN,
-                            "Two daemons on one folder fight each other. Stop the extra ones.",
-                            fix='pgrep -a -f yandex-disk'))
+    # 7. duplicate daemons, other front ends, stuck files
+    daemons, frontends = scan_processes()
+    if len(daemons) > 1:
+        checks.append(Check("dupes", f"{len(daemons)} yandex-disk daemons are running", WARN,
+                            "Two daemons on one folder fight each other. Stop the extra ones. PIDs: "
+                            + ", ".join(str(p) for p, _ in daemons),
+                            fix="pgrep -a -x yandex-disk"))
+    for pid, name in frontends:
+        checks.append(Check("frontend", f"{name} is also running", INFO,
+                            f"Another Yandex Disk tray app (PID {pid}) controls the same daemon. Both work, "
+                            "but you will get two icons and two sets of notifications.",
+                            fix=f"pkill -f {name}"))
+    if daemons:
+        from . import repair
+        st_path = st.error_path if binary else ""
+        stuck = repair.find_stuck(str(sync_dir), st_path, st.errors[-1] if binary and st.errors else "")
+        if stuck and (st.state != "idle" or st_path):
+            checks.append(Check("stuck", f"{len(stuck)} file{'' if len(stuck) == 1 else 's'} can't upload", FAIL,
+                                "The server rejects their update: " + ", ".join(s.path for s in stuck[:4])
+                                + (f" and {len(stuck) - 4} more" if len(stuck) > 4 else ""),
+                                action="open_stuck"))
 
     # 8. network
     try:

@@ -102,6 +102,7 @@ class DaemonStatus:
     progress_pct: float | None = None
     last_items: list[tuple[str, str]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    error_path: str = ""            # file the daemon is stuck on ("Path:" line)
     raw: str = ""
 
     @property
@@ -165,6 +166,8 @@ def parse_status(text: str, exit_code: int = 0) -> DaemonStatus:
             in_last = True
         elif k == "error":
             st.errors.append(v)
+        elif k == "path" and not in_last:
+            st.error_path = v.strip().strip("'\"")
         elif in_last:
             m = _ITEM_RE.match(line)
             if m:

@@ -8,13 +8,14 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget, QListWi
 from .. import icons
 from .pages.activity import ActivityPage, PublishedPage
 from .pages.overview import OverviewPage
+from .pages.stuck import StuckPage
 from .pages.settings_pages import (AccountPage, AppearancePage, ExclusionsPage, FoldersPage, GeneralPage,
                                    NetworkPage, NotificationsPage)
 from .pages.tools import AboutPage, ConsolePage, DiagnosticsPage
 from .widgets import StatusDot, label
 
 GROUPS = [
-    ("", [OverviewPage, ActivityPage, PublishedPage]),
+    ("", [OverviewPage, ActivityPage, StuckPage, PublishedPage]),
     ("Settings", [GeneralPage, AccountPage, FoldersPage, ExclusionsPage, NetworkPage, NotificationsPage,
                   AppearancePage]),
     ("Help", [DiagnosticsPage, ConsolePage, AboutPage]),

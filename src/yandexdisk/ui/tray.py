@@ -36,6 +36,7 @@ class Tray(QSystemTrayIcon):
         self.menu.aboutToShow.connect(self._refresh_dynamic)
         ctx.daemon.statusChanged.connect(self._status)
         ctx.daemon.busyChanged.connect(lambda busy: self.a_toggle.setEnabled(not busy))
+        ctx.stuckChanged.connect(lambda _l: self._status(ctx.daemon.status))
         self._status(ctx.daemon.status)
 
     def _ic(self, name: str):
@@ -59,6 +60,7 @@ class Tray(QSystemTrayIcon):
         self.h_usage = self._act(m, "", enabled=False)
         self.h_progress = self._act(m, "", enabled=False)
         self.h_error = self._act(m, "", "warn", lambda: ctx.show_page("diagnostics"))
+        self.a_stuck = self._act(m, "", "upload", lambda: ctx.show_page("stuck"))
         m.addSeparator()
 
         self.a_toggle = self._act(m, "Start sync", "play", ctx.toggle_daemon)
@@ -73,6 +75,7 @@ class Tray(QSystemTrayIcon):
         m.addSeparator()
 
         self._act(m, "Check for problems", "diagnostics", lambda: ctx.show_page("diagnostics"))
+        self._act(m, "Stuck files", "warn", lambda: ctx.show_page("stuck"))
         self._act(m, "Commands and log", "log", lambda: ctx.show_page("console"))
         sm = m.addMenu(self._ic("general"), "Settings")
         for key, text, ic in SETTINGS_ENTRIES:
@@ -161,8 +164,12 @@ class Tray(QSystemTrayIcon):
         else:
             self.h_progress.setVisible(False)
         err = st.errors[-1] if st.errors else ""
-        self.h_error.setText(f"Error: {err}" if err else "")
+        where = f" at {os.path.basename(st.error_path)}" if st.error_path else ""
+        self.h_error.setText(f"Error: {err}{where}" if err else "")
         self.h_error.setVisible(bool(err))
+        n = len(self.ctx.stuck)
+        self.a_stuck.setText(f"Fix stuck files ({n})" if n else "")
+        self.a_stuck.setVisible(bool(n))
 
         self.a_toggle.setText("Stop sync" if running else "Start sync")
         self.a_toggle.setIcon(self._ic("stop" if running else "play"))
@@ -182,7 +189,7 @@ class Tray(QSystemTrayIcon):
         if st.total:
             tip += f"\n{format_size(st.used)} of {format_size(st.total)} used"
         if err:
-            tip += f"\n{err}"
+            tip += f"\n{err}" + (f": {st.error_path}" if st.error_path else "")
         self.setToolTip(tip)
 
     def _set_icon(self, st: S.DaemonStatus):
