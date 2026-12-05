@@ -193,6 +193,28 @@ def run_checks(settings) -> list[Check]:
                                 + (f" and {len(stuck) - 4} more" if len(stuck) > 4 else ""),
                                 action="open_stuck"))
 
+    # 7b. indexing and unreadable files
+    if sync_dir.is_dir():
+        from . import repair
+        stats = repair.index_stats(str(sync_dir), 1.0)
+        if stats["index"] > 6:
+            why = []
+            if stats["restarts"]:
+                why.append(f"the daemon was restarted {stats['restarts']} times")
+            unread = repair.find_unreadable(str(sync_dir), check=False)
+            if unread:
+                why.append(f"{len(unread)} files can't be read")
+            checks.append(Check("index", f"The daemon indexed {stats['index']} times in the last hour", WARN,
+                                "Indexing walks the whole folder. " + ("Likely because " + " and ".join(why) + "."
+                                                                       if why else "Something keeps changing files."),
+                                action="open_stuck"))
+        unread = repair.find_unreadable(str(sync_dir), check=False)
+        if unread:
+            checks.append(Check("unread", f"The daemon can't read {len(unread)} files", WARN,
+                                "; ".join(f"{u.path} ({u.message})" for u in unread[:3])
+                                + (f" and {len(unread) - 3} more" if len(unread) > 3 else ""),
+                                action="open_stuck"))
+
     # 8. network
     try:
         with socket.create_connection(("cloud-api.yandex.net", 443), timeout=4):

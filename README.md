@@ -105,12 +105,15 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
   with the system, restarts on failure, optional start at boot before login (linger), start/stop/restart,
   service log, and "one Yandex Disk at a time": shows other daemons and tray apps such as
   yandex-disk-indicator, quits them or stops them starting at login, and hands everything to the service.
-- **Account** — sign in (device code flow driven from the window), sign out, storage summary.
+- **Account** — your Yandex profile (photo, name, login, e-mail, plan) through a separate read-only
+  connection, sync sign-in for the daemon (device code flow driven from the window), sign out, storage.
 - **Folders and sync mode** — sync folder, two-way or download-only modes, config and token files.
 - **Excluded folders** — pick or type folders the daemon must skip.
 - **Network** — system proxy, no proxy, or manual HTTP/HTTPS/SOCKS4/SOCKS5 proxy with login.
 - **Notifications** — sync finished, new files, errors, start/stop, link copied, do not disturb.
 - **Appearance** — light, dark or system theme; colored or monochrome tray icon.
+- **Files the daemon can't read** (on Stuck files) — `DIGEST … read error` lines from the daemon's log,
+  each file test-read here too, with "make the daemon read it again", fix permission, exclude its folder.
 - **Daemon log** — the daemon's own core.log, live: every request to the server and the answer it got,
   refusals in red, filter by file name, only problems, follow and pause.
 - **Diagnostics** — checks the daemon, config, token, folder, exclusions, duplicate daemons, network,
@@ -151,6 +154,12 @@ yandexdisk --version          also -v, -V, --Version
 ```
 
 `yd` works everywhere `yandexdisk` does.
+
+## Updates
+
+The app checks PyPI once a day (can be switched off on About). When a new version is out it says so
+in a notification and in the tray menu; **Update now** installs it with pip in the background, showing
+pip's output, and **Restart now** starts the new version.
 
 ## License
 

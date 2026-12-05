@@ -649,3 +649,96 @@ def file_history(sync_dir: str, rel: str, lines: list[str] | None = None, limit:
             kind, text = "info", rest.replace(needle, "…").strip()
         out.append(LogEvent(when, kind, text, code, rest))
     return out[-limit:]
+
+
+# ---------------------------------------------------------- unreadable files
+_RE_DIGEST = re.compile(_TS + r'\s+DIGEST\s+"(?P<path>[^"]+)"\s+read error\s+\("(?P<msg>[^"]*)"\)')
+
+
+@dataclass
+class Unreadable:
+    path: str
+    message: str
+    count: int = 0
+    last_seen: float = 0.0
+    local: str = ""           # what we found when we tried to read it ourselves
+
+
+def check_readable(full: Path) -> str:
+    """Try to read the file the way the daemon would. Returns a plain-language verdict."""
+    try:
+        st = full.lstat()
+    except FileNotFoundError:
+        return "Not on this computer any more"
+    except OSError as e:
+        return f"Cannot look at it: {e.strerror or e}"
+    import stat as _s
+    if _s.S_ISLNK(st.st_mode):
+        if not full.exists():
+            return "A link that points nowhere"
+        return "A link; the daemon may not follow it"
+    if not os.access(full, os.R_OK):
+        return "You do not have permission to read it"
+    try:
+        with open(full, "rb") as fh:
+            fh.read(1024 * 1024)
+            if st.st_size > 2 * 1024 * 1024:
+                fh.seek(-1024 * 1024, os.SEEK_END)
+                fh.read()
+    except OSError as e:
+        return f"Reading fails here too: {e.strerror or e}"
+    if len(full.name.encode("utf-8", "surrogateescape")) > 255:
+        return "The name is longer than 255 bytes"
+    try:
+        full.name.encode("utf-8")
+    except UnicodeEncodeError:
+        return "The name is not valid UTF-8"
+    return "Reads fine here"
+
+
+def find_unreadable(sync_dir: str, log_lines: list[str] | None = None, check: bool = True) -> list[Unreadable]:
+    base = Path(sync_dir).expanduser()
+    if log_lines is None:
+        log_lines = read_log_tail(base / ".sync" / "core.log")
+    found: dict[str, Unreadable] = {}
+    for line in log_lines:
+        m = _RE_DIGEST.search(line)
+        if not m:
+            continue
+        u = found.setdefault(m["path"], Unreadable(m["path"], m["msg"]))
+        u.count += 1
+        u.last_seen = parse_ts(m["ts"])
+        u.message = m["msg"]
+    out = sorted(found.values(), key=lambda u: -u.last_seen)
+    if check:
+        for u in out:
+            u.local = check_readable(base / u.path)
+    return out
+
+
+def touch(full: Path) -> None:
+    """Give the file a new modification time so the daemon reads it again from scratch."""
+    os.utime(full, None)
+
+
+def index_stats(sync_dir: str, hours: float = 1.0) -> dict:
+    """How often the daemon indexed and restarted recently, from cli.log."""
+    lines = read_log_tail(Path(sync_dir).expanduser() / ".sync" / "cli.log", 512 * 1024)
+    cutoff = time.time() - hours * 3600
+    rx = re.compile(r"(\d{4}-\w{3}-\d{2} \d{2}:\d{2}:\d{2})")
+    idx = restarts = 0
+    for ln in lines:
+        m = rx.search(ln)
+        if not m:
+            continue
+        try:
+            t = datetime.strptime(m.group(1), "%Y-%b-%d %H:%M:%S").timestamp()
+        except ValueError:
+            continue
+        if t < cutoff:
+            continue
+        if "Core set status: index" in ln:
+            idx += 1
+        if "Start log" in ln or "Daemon stop by client" in ln:
+            restarts += 1
+    return {"index": idx, "restarts": restarts, "hours": hours}

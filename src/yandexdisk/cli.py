@@ -234,8 +234,8 @@ def cmd_repair(a) -> int:
     for n, batch in enumerate(batches, 1):
         if len(batches) > 1:
             print(f"\n[{n}/{len(batches)}] {batch[0]}")
-        eng = repair.RepairEngine(sync_dir, batch, kick=lambda: _daemon(["sync"], capture=True),
-                                  restart=restart, restart_when_stuck=not a.no_restart)
+        eng = repair.RepairEngine(sync_dir, batch, kick=None,
+                                  restart=restart, restart_when_stuck=a.restart)
         shown = 0
         try:
             while True:
@@ -385,7 +385,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("paths", nargs="*", help="files to re-upload, relative to the Yandex Disk folder")
     p.add_argument("--all", action="store_true", help="re-upload every stuck file")
     p.add_argument("--restore", action="store_true", help="put back files parked by an unfinished repair")
-    p.add_argument("--no-restart", action="store_true", help="never restart the daemon to skip its retry delay")
+    p.add_argument("--restart", action="store_true",
+                   help="restart the daemon when it sits in its two-minute retry delay (it re-indexes everything)")
     p.add_argument("--one-by-one", action="store_true", help="repair the files one after another")
     p.add_argument("--log", metavar="PATH", help="show what the daemon sent and got back for one file")
     p.set_defaults(func=cmd_repair)

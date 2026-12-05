@@ -48,7 +48,9 @@ class Repairer(QObject):
     def _run(self, rel_paths: list[str]) -> str:
         d = self.ctx.daemon
         self.engine = repair.RepairEngine(
-            self.ctx.sync_dir(), rel_paths, kick=lambda: d.sync(), restart=lambda: d.restart(),
+            # no kick: the daemon sees the moves through inotify; "yandex-disk sync" would make it
+            # walk (index) the whole folder again
+            self.ctx.sync_dir(), rel_paths, kick=None, restart=lambda: d.restart(),
             restart_when_stuck=bool(self.ctx.settings["repair_restart_daemon"]))
         self.ctx.log("info", f"Repair started for {len(self.engine.jobs)} files "
                              f"(parked in {self.engine.session.root})")

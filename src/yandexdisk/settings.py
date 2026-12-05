@@ -45,7 +45,13 @@ DEFAULTS: dict[str, Any] = {
     "auto_repair_after": 2,             # ... once a file has failed this many times
     "auto_repair_cooldown": 60,         # minutes before the same file is tried again
     "auto_repair_notify": True,
-    "repair_restart_daemon": True,      # restart the daemon to skip its 2-minute retry delay
+    "repair_restart_daemon": False,     # restarting makes the daemon index the whole folder again
+    "oauth_client_id": "",              # app registered at oauth.yandex.com, for the profile
+    "oauth_client_secret": "",
+    "check_updates": True,
+    "last_update_check": 0.0,
+    "skip_version": "",
+    "settings_version": 2,
     "shortcut_folder": False,
     "shortcut_app": False,
     "shortcut_service": False,
@@ -73,6 +79,10 @@ class Settings:
         self.data: dict[str, Any] = dict(DEFAULTS)
         if isinstance(data, dict):
             self.data.update({k: v for k, v in data.items() if k in DEFAULTS})
+            if int(data.get("settings_version", 1)) < 2:
+                # 0.1.1: daemon restarts during repairs caused full re-indexing; off by default now
+                self.data["repair_restart_daemon"] = False
+                self.data["settings_version"] = 2
 
     def __getitem__(self, key: str) -> Any:
         return self.data.get(key, DEFAULTS.get(key))

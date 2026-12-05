@@ -75,6 +75,9 @@ class Context(QObject):
         from .repair_runner import Repairer
         self.repairer = Repairer(self)
         self.repairer.finished.connect(self._repair_finished)
+        from .updater import Updater
+        self.updater = Updater(self)
+        self.updater.checked.connect(self._update_checked)
         self.window = None
         self.tray = None
         self._new_this_sync: list[dict] = []
@@ -106,6 +109,10 @@ class Context(QObject):
             hidden = False
         self.log("info", f"yandexdisk {__version__} started")
         QTimer.singleShot(4000, self._check_leftovers)
+        QTimer.singleShot(20000, self.updater.maybe_check_daily)
+        self._upd_timer = QTimer(self)
+        self._upd_timer.timeout.connect(self.updater.maybe_check_daily)
+        self._upd_timer.start(3 * 3600 * 1000)
         self.daemon.start_polling()
         self._svc_timer.start(15000)
         if self.settings["start_daemon_on_launch"]:
@@ -113,6 +120,15 @@ class Context(QObject):
         if not hidden or page:
             self.show_page(page)
         self.app.aboutToQuit.connect(self._about_to_quit)
+
+    def _update_checked(self, latest: str, msg: str):
+        if self.updater.available and latest != self.settings["skip_version"]:
+            if getattr(self, "_told_update", "") != latest:
+                self._told_update = latest
+                self.notify("Yandex Disk", f"Version {latest} is ready. Open About to update with one click.",
+                            force=True)
+        if self.tray:
+            self.tray.set_update(latest if self.updater.available else "")
 
     def _check_leftovers(self):
         sessions = repair.load_sessions()
@@ -327,6 +343,7 @@ class Context(QObject):
             return
         if self.tray is None or not self.tray.isVisible():
             return
+        self._last_notice = title
         icon = {"error": QSystemTrayIcon.Critical, "warn": QSystemTrayIcon.Warning}.get(
             kind, QSystemTrayIcon.Information)
         self.tray.showMessage(title, msg, icon, 6000)

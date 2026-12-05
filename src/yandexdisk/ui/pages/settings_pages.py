@@ -6,11 +6,11 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QVBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QRadioButton,
                                QSpinBox, QWidget)
 
-from ... import autostart, icons, service, shortcuts, ydconfig
+from ... import autostart, icons, service, shortcuts, yandex_api, ydconfig
 from ...daemon import find_binary
 from ...status import format_size
 from ..widgets import Page, button, label, row
@@ -243,7 +243,45 @@ class AccountPage(Page):
 
     def build(self):
         ctx = self.ctx
-        s = self.section("Sign-in")
+        from ..profile import ProfileCard
+        s = self.section("Yandex profile",
+                         "Your photo, name, e-mail and plan. This is a separate, read-only connection; the "
+                         "sync sign-in below only gives the daemon its own encrypted token, which no other "
+                         "program can read.")
+        self.card = ProfileCard(ctx)
+        s.addWidget(self.card)
+        self.b_connect = button("Connect profile", "account", "Primary")
+        self.b_connect.clicked.connect(self._connect)
+        self.b_disconnect = button("Disconnect profile")
+        self.b_disconnect.clicked.connect(self._disconnect)
+        self.b_reload = button("Refresh", "sync")
+        self.b_reload.clicked.connect(lambda: self.card.load())
+        s.addLayout(row(self.b_connect, self.b_disconnect, self.b_reload))
+        self.oauth_box = QWidget()
+        ob = QVBoxLayout(self.oauth_box)
+        ob.setContentsMargins(0, 6, 0, 0)
+        ob.setSpacing(6)
+        ob.addWidget(label("One-time setup: register a free app at oauth.yandex.com (platform: "
+                           "\"Web services\", Redirect URI: https://oauth.yandex.com/verification_code) and "
+                           "tick these permissions: " + yandex_api.SCOPES_HINT
+                           + ". Then paste its ClientID and Client secret here.", "Muted", wrap=True))
+        f = _form()
+        self.cid = QLineEdit(ctx.settings["oauth_client_id"])
+        self.cid.setPlaceholderText("ClientID")
+        self.cid.editingFinished.connect(lambda: ctx.settings.set("oauth_client_id", self.cid.text().strip()))
+        self.csec = QLineEdit(ctx.settings["oauth_client_secret"])
+        self.csec.setEchoMode(QLineEdit.Password)
+        self.csec.setPlaceholderText("Client secret")
+        self.csec.editingFinished.connect(lambda: ctx.settings.set("oauth_client_secret", self.csec.text().strip()))
+        f.addRow("ClientID", self.cid)
+        f.addRow("Client secret", self.csec)
+        ob.addLayout(f)
+        b_reg = button("Register an app at oauth.yandex.com", "external")
+        b_reg.clicked.connect(lambda: ctx.open_url("https://oauth.yandex.com/client/new"))
+        ob.addLayout(row(b_reg))
+        s.addWidget(self.oauth_box)
+
+        s = self.section("Sync sign-in", "The daemon's own token. Signing in here is what lets yandex-disk sync.")
         self.state = label("", "StatValue")
         self.detail = label("", "Muted", wrap=True, select=True)
         s.addWidget(self.state)
@@ -280,7 +318,38 @@ class AccountPage(Page):
         for k, w in self.st.items():
             w.setText(format_size(getattr(st, k)))
 
+    def _connect(self):
+        from ..profile import ConnectDialog
+        self.ctx.settings.set("oauth_client_id", self.cid.text().strip())
+        self.ctx.settings.set("oauth_client_secret", self.csec.text().strip())
+        if not self.cid.text().strip() or not self.csec.text().strip():
+            QMessageBox.information(self, "Connect profile",
+                                    "Paste the ClientID and Client secret of your app first. The setup steps "
+                                    "are right below the buttons.")
+            self.oauth_box.show()
+            return
+        if ConnectDialog(self.ctx, self).exec():
+            self.card.load()
+        self._profile_buttons()
+
+    def _disconnect(self):
+
+        yandex_api.forget()
+        self.card.load()
+        self._profile_buttons()
+
+    def _profile_buttons(self):
+
+        connected = bool(yandex_api.load_token())
+        self.b_connect.setVisible(not connected)
+        self.b_disconnect.setVisible(connected)
+        self.b_reload.setVisible(connected)
+        self.oauth_box.setVisible(not connected)
+
     def on_show(self):
+        self._profile_buttons()
+        if not self.card.data:
+            self.card.load()
         cfg = self.ctx.load_ydconfig()
         auth = Path(cfg.auth).expanduser()
         if self.ctx.signed_in():

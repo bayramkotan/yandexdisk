@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
@@ -79,6 +80,39 @@ class StuckPage(Page):
         self.body.addWidget(label("Your files are never deleted. During the repair they wait in "
                                   f"{repair.REUPLOAD_DIR} and the old copies on Yandex Disk go to the Trash.",
                                   "Faint", wrap=True))
+        # files the daemon cannot read (DIGEST read error)
+        ubox = self.section("Files the daemon can't read",
+                            "The daemon must read a file to fingerprint it before syncing. When reading fails it "
+                            "keeps retrying and indexing. Each file is also test-read here, so you can see "
+                            "whether the problem is the file or the daemon.")
+        self.unread_sum = label("", "Muted")
+        ubox.addWidget(self.unread_sum)
+        self.unread = QTableWidget(0, 4)
+        self.unread.setHorizontalHeaderLabels(["File", "The daemon says", "Times", "Read test here"])
+        self.unread.verticalHeader().hide()
+        self.unread.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.unread.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.unread.setShowGrid(False)
+        self.unread.setMinimumHeight(160)
+        uh = self.unread.horizontalHeader()
+        uh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for k in (1, 2, 3):
+            uh.setSectionResizeMode(k, QHeaderView.ResizeToContents)
+        ubox.addWidget(self.unread)
+        b_touch = button("Make the daemon read it again", "sync",
+                         tip="Gives the file a new modification time, so the daemon reads it from scratch")
+        b_touch.clicked.connect(self._touch)
+        b_perm = button("Fix read permission", "key")
+        b_perm.clicked.connect(self._fix_perm)
+        b_excl = button("Exclude its folder", "exclude")
+        b_excl.clicked.connect(self._exclude_folder)
+        b_ushow = button("Show in folder", "folder")
+        b_ushow.clicked.connect(lambda: self._unread_sel() and self.ctx.reveal(
+            os.path.join(self.ctx.sync_dir(), self._unread_sel()[0])))
+        b_uscan = button("Check again", "sync")
+        b_uscan.clicked.connect(self._load_unreadable)
+        ubox.addLayout(row(b_touch, b_perm, b_excl, b_ushow, None, b_uscan, stretch_last=True))
+
         # what the daemon sent and what came back, for the selected file
         fbox = self.section("Selected file",
                             "Everything the daemon logged about this file: what it sent to the server and what "
@@ -191,7 +225,74 @@ class StuckPage(Page):
         self.reload(ctx.stuck)
 
     # ------------------------------------------------------------------ data
+    def _load_unreadable(self):
+        found = repair.find_unreadable(self.ctx.sync_dir())
+        self._unread = found
+        self.unread.setRowCount(len(found))
+        for r, u in enumerate(found):
+            it = QTableWidgetItem(icons.icon("file", "#8D95A3"), u.path)
+            it.setData(Qt.UserRole, u.path)
+            it.setToolTip(u.path)
+            self.unread.setItem(r, 0, it)
+            self.unread.setItem(r, 1, QTableWidgetItem(u.message))
+            self.unread.setItem(r, 2, QTableWidgetItem(str(u.count)))
+            self.unread.setItem(r, 3, QTableWidgetItem(u.local))
+        fine = sum(1 for u in found if u.local == "Reads fine here")
+        if found:
+            self.unread_sum.setText(f"{len(found)} files in the recent log. {fine} of them read fine here: for "
+                                    "those, 'Make the daemon read it again' usually clears the error.")
+        else:
+            self.unread_sum.setText("No read errors in the recent daemon log.")
+
+    def _unread_sel(self) -> list[str]:
+        rows = sorted({i.row() for i in self.unread.selectedIndexes()})
+        return [self.unread.item(r, 0).data(Qt.UserRole) for r in rows]
+
+    def _touch(self):
+        base = self.ctx.sync_dir()
+        done = 0
+        for rel in self._unread_sel() or [u.path for u in getattr(self, "_unread", [])]:
+            try:
+                repair.touch(Path(base) / rel)
+                done += 1
+            except OSError as e:
+                self.ctx.log("warn", f"Could not touch {rel}: {e}")
+        self.ctx.log("info", f"Asked the daemon to read {done} files again")
+        QMessageBox.information(self, "Read again", f"{done} files will be read again by the daemon.")
+
+    def _fix_perm(self):
+        import stat
+        base = self.ctx.sync_dir()
+        for rel in self._unread_sel():
+            p = Path(base) / rel
+            try:
+                p.chmod(p.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR)
+                self.ctx.log("info", f"Read permission fixed for {rel}")
+            except OSError as e:
+                QMessageBox.warning(self, "Fix read permission",
+                                    f"{rel}: {e}\n\nIf the file belongs to another user, run:\n"
+                                    f"sudo chown \"$USER\": \"{p}\"")
+        self._load_unreadable()
+
+    def _exclude_folder(self):
+        sel = self._unread_sel()
+        if not sel:
+            return
+        folder = os.path.dirname(sel[0])
+        if not folder:
+            QMessageBox.information(self, "Exclude", "The file is in the root folder; only folders can be excluded.")
+            return
+        if QMessageBox.question(self, "Exclude its folder",
+                                f"Stop syncing the folder {folder}? It stays on Yandex Disk and on this computer, "
+                                "but changes are no longer synced.") != QMessageBox.Yes:
+            return
+        cfg = self.ctx.load_ydconfig()
+        if folder not in cfg.exclude_dirs:
+            cfg.exclude_dirs.append(folder)
+            self.ctx.save_ydconfig(cfg)
+
     def on_show(self):
+        self._load_unreadable()
         self._load_history()
         self._progress()
         self.cb_auto.setChecked(bool(self.ctx.settings["auto_repair"]))

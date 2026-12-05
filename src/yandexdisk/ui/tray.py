@@ -34,6 +34,7 @@ class Tray(QSystemTrayIcon):
         self._build()
         self.setContextMenu(self.menu)
         self.activated.connect(self._activated)
+        self.messageClicked.connect(lambda: ctx.show_page("about") if ctx.updater.available else ctx.show_page(None))
         self.menu.aboutToShow.connect(self._refresh_dynamic)
         ctx.daemon.statusChanged.connect(self._status)
         ctx.daemon.busyChanged.connect(lambda busy: self.a_toggle.setEnabled(not busy))
@@ -88,6 +89,8 @@ class Tray(QSystemTrayIcon):
         m.addAction(self.a_dnd)
         m.addSeparator()
 
+        self.a_update = self._act(m, "", "upload", lambda: ctx.show_page("about"))
+        self.a_update.setVisible(False)
         self._act(m, "Open control center", "window", lambda: ctx.show_page(None))
         self._act(m, "Search actions and settings…", "search", lambda: ctx.window.open_palette())
         self._act(m, "About", "about", lambda: ctx.show_page("about"))
@@ -145,6 +148,10 @@ class Tray(QSystemTrayIcon):
         self._fill_recent()
         self._fill_links()
         self.a_dnd.setChecked(bool(self.ctx.settings["do_not_disturb"]))
+
+    def set_update(self, version: str):
+        self.a_update.setText(f"Update to {version}" if version else "")
+        self.a_update.setVisible(bool(version))
 
     def rebuild(self):
         self._build()

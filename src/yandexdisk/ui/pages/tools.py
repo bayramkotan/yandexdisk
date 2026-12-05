@@ -250,20 +250,36 @@ class AboutPage(Page):
 
     def build(self):
         ctx = self.ctx
+        up = ctx.updater
         s = self.section("Versions")
         self.versions = label("", wrap=True, select=True)
         s.addWidget(self.versions)
-        s = self.section("Updates")
-        self.update_lbl = label("", "Muted", wrap=True)
-        b_check = button("Check for updates", "sync")
-        b_check.clicked.connect(self._check)
-        s.addLayout(row(b_check, 10, self.update_lbl))
-        cmd = QLineEdit("yandexdisk update")
-        cmd.setReadOnly(True)
-        cmd.setObjectName("Mono")
-        cp = button("Copy", "copy")
-        cp.clicked.connect(lambda: ctx.copy(cmd.text(), "Command copied"))
-        s.addLayout(row(cmd, cp, stretch_last=True))
+
+        s = self.section("Updates", "Updates come from PyPI and install with pip in the background. "
+                                    "Nothing to type.")
+        self.update_lbl = label("", "StatValue", wrap=True)
+        s.addWidget(self.update_lbl)
+        self.b_check = button("Check for updates", "sync")
+        self.b_check.clicked.connect(self._check)
+        self.b_install = button("Update now", "upload", "Primary")
+        self.b_install.clicked.connect(self._install)
+        self.b_restart = button("Restart now", "restart", "Primary")
+        self.b_restart.clicked.connect(up.restart_app)
+        self.b_install.hide()
+        self.b_restart.hide()
+        s.addLayout(row(self.b_check, self.b_install, self.b_restart))
+        from PySide6.QtWidgets import QCheckBox
+        cb = QCheckBox("Check for updates once a day and tell me")
+        cb.setChecked(bool(ctx.settings["check_updates"]))
+        cb.toggled.connect(lambda v: ctx.settings.set("check_updates", bool(v)))
+        s.addWidget(cb)
+        self.pip_out = QPlainTextEdit()
+        self.pip_out.setReadOnly(True)
+        self.pip_out.setObjectName("Mono")
+        self.pip_out.setMaximumHeight(170)
+        self.pip_out.hide()
+        s.addWidget(self.pip_out)
+
         s = self.section("Links")
         for text, url in [("Source code on GitHub", "https://github.com/bayramkotan/yandexdisk"),
                           ("Package on PyPI", "https://pypi.org/project/yandexdisk/"),
@@ -273,8 +289,9 @@ class AboutPage(Page):
             s.addLayout(row(b))
         s.addWidget(label("This app is not made by Yandex. It runs the official yandex-disk program "
                           "and shows what it reports. Released under the MIT license.", "Faint", wrap=True))
-        self._bridge = _Bridge()
-        self._bridge.done.connect(self.update_lbl.setText)
+        up.checked.connect(self._checked)
+        up.output.connect(self._pip_line)
+        up.installed.connect(self._installed)
 
     def on_show(self):
         import platform
@@ -282,19 +299,38 @@ class AboutPage(Page):
         self.versions.setText(f"yandexdisk {__version__}\n"
                               f"yandex-disk daemon {self.ctx.daemon.version or 'not found'}\n"
                               f"Python {platform.python_version()}, PySide6 {pyside}")
+        up = self.ctx.updater
+        if up.available:
+            self._checked(up.latest, f"Version {up.latest} is available. You have {__version__}.")
+        elif not self.update_lbl.text():
+            self._check()
 
     def _check(self):
         self.update_lbl.setText("Checking PyPI…")
+        self.b_check.setEnabled(False)
+        self.ctx.updater.check()
 
-        def work():
-            try:
-                with urllib.request.urlopen("https://pypi.org/pypi/yandexdisk/json", timeout=8) as r:
-                    latest = json.load(r)["info"]["version"]
-                if latest == __version__:
-                    msg = f"You have the latest version, {__version__}."
-                else:
-                    msg = f"Version {latest} is available. You have {__version__}."
-            except Exception as e:  # noqa: BLE001
-                msg = f"Could not reach PyPI: {e}"
-            self._bridge.done.emit(msg)
-        threading.Thread(target=work, daemon=True).start()
+    def _checked(self, latest: str, msg: str):
+        self.b_check.setEnabled(True)
+        self.update_lbl.setText(msg)
+        self.b_install.setVisible(self.ctx.updater.available)
+        if self.ctx.updater.available:
+            self.b_install.setText(f"Update to {latest}")
+
+    def _install(self):
+        self.b_install.setEnabled(False)
+        self.b_check.setEnabled(False)
+        self.pip_out.clear()
+        self.pip_out.show()
+        self.update_lbl.setText(f"Installing {self.ctx.updater.latest}…")
+        self.ctx.updater.install()
+
+    def _pip_line(self, line: str):
+        self.pip_out.appendPlainText(line)
+
+    def _installed(self, ok: bool, msg: str):
+        self.update_lbl.setText(msg)
+        self.b_check.setEnabled(True)
+        self.b_install.setEnabled(True)
+        self.b_install.setVisible(not ok and self.ctx.updater.available)
+        self.b_restart.setVisible(ok)
