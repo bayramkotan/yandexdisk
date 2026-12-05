@@ -12,7 +12,7 @@ from . import __version__
 
 VERSION_FLAGS = {"-v", "-V", "--version", "--Version", "-version", "--VERSION", "version"}
 
-PAGES = ["overview", "activity", "stuck", "published", "general", "account", "folders", "exclusions", "network",
+PAGES = ["overview", "activity", "stuck", "published", "general", "service", "account", "folders", "exclusions", "network",
          "notifications", "appearance", "diagnostics", "console", "about"]
 
 
@@ -256,6 +256,75 @@ def cmd_repair(a) -> int:
     return 1 if still else 0
 
 
+def cmd_service(a) -> int:
+    from . import service
+    if not service.available():
+        print("systemd user services are not available on this system.")
+        return 1
+    act = a.action
+    if act == "status":
+        st = service.state()
+        print(f"Unit       {service.UNIT} ({'installed' if st.installed else 'not installed'})")
+        print(f"State      {st.active}{' / ' + st.sub if st.sub else ''}")
+        print(f"At boot    {'yes' if st.enabled else 'no'}")
+        print(f"Linger     {'yes (runs without a login)' if st.linger else 'no'}")
+        if st.pid:
+            print(f"PID        {st.pid}")
+        return 0 if st.running else 3
+    if act == "logs":
+        print(service.journal(a.lines))
+        return 0
+    if act in ("install", "enable"):
+        binary = _binary()
+        if not binary:
+            return 127
+        code, out = _daemon(["status", *_cfg_args()], capture=True)
+        from .status import parse_status
+        if parse_status(out, code).running and not service.state().running:
+            print("Stopping the daemon that is already running so systemd can take over")
+            _daemon(["stop"], capture=True)
+        cfg = os.path.expanduser(_settings()["config_path"])
+        ok, out = service.install(binary, cfg if os.path.isfile(cfg) else "")
+        print(("Installed " if ok else "Install failed: ") + out)
+        if not ok:
+            return 1
+        ok, out = service.enable(now=True)
+        print("Enabled and started" if ok else f"Enable failed: {out}")
+        return 0 if ok else 1
+    if act == "disable":
+        ok, out = service.disable(now=True)
+        print("Disabled and stopped" if ok else out)
+        return 0 if ok else 1
+    if act == "remove":
+        ok, out = service.uninstall()
+        print("Removed" if ok else out)
+        return 0 if ok else 1
+    if act == "linger":
+        ok, out = service.set_linger(a.value != "off")
+        print(out if ok else f"{out}\nRun: {service.LINGER_FIX}")
+        return 0 if ok else 1
+    code, out = service.systemctl(act, service.UNIT)
+    if out:
+        print(out)
+    return code
+
+
+def cmd_shortcuts(a) -> int:
+    from . import shortcuts, ydconfig
+    kinds = list(shortcuts.KINDS) if not a.kinds else a.kinds
+    bad = [k for k in kinds if k not in shortcuts.KINDS]
+    if bad:
+        print("Unknown shortcut: " + ", ".join(bad) + ". Use folder, app or service.")
+        return 2
+    sync_dir = os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
+    for k in kinds:
+        if a.action == "create":
+            print(f"Created {shortcuts.create(k, sync_dir)}")
+        else:
+            print(("Removed " if shortcuts.remove(k) else "Not found: ") + str(shortcuts.path_for(k)))
+    return 0
+
+
 def cmd_update(a) -> int:
     base = [sys.executable, "-m", "pip", "install", "--upgrade", "yandexdisk"]
     p = subprocess.run(base, capture_output=True, text=True)
@@ -309,6 +378,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="re-upload every stuck file")
     p.add_argument("--restore", action="store_true", help="put back files parked by an unfinished repair")
     p.set_defaults(func=cmd_repair)
+    p = sub.add_parser("service", help="run the daemon as a systemd user service")
+    p.add_argument("action", choices=["status", "install", "enable", "disable", "remove", "start", "stop",
+                                      "restart", "logs", "linger"])
+    p.add_argument("value", nargs="?", choices=["on", "off"], help="for linger: on or off")
+    p.add_argument("-n", "--lines", type=int, default=100, help="lines of log to show")
+    p.set_defaults(func=cmd_service)
+    p = sub.add_parser("shortcuts", help="desktop shortcuts for the folder, the app and the service page")
+    p.add_argument("action", choices=["create", "remove"])
+    p.add_argument("kinds", nargs="*", metavar="folder|app|service")
+    p.set_defaults(func=cmd_shortcuts)
     sub.add_parser("update", help="upgrade yandexdisk from PyPI").set_defaults(func=cmd_update)
     return ap
 

@@ -74,8 +74,13 @@ Left click opens the control center, middle click syncs now. Both are configurab
   found in the daemon's own log, with one-click re-upload from scratch: the files are parked outside the
   folder, the daemon removes the old copies, the files go back and upload fresh. Nothing is deleted locally.
 - **Public links** — share files and folders, copy, open or remove links.
-- **General** — start at login, start or stop sync with the app, tray click actions, check intervals,
-  custom path to the daemon program.
+- **General** — start at login, run sync as a system service, desktop shortcuts (Yandex Disk folder,
+  control center, service page), automatic repair of stuck files, start or stop sync with the app, tray
+  click actions, check intervals, custom path to the daemon program.
+- **Background service** — runs the daemon as the systemd user service `yandexdisk-daemon.service`: starts
+  with the system, restarts on failure, optional start at boot before login (linger), start/stop/restart,
+  service log, and "one Yandex Disk at a time": shows other daemons and tray apps such as
+  yandex-disk-indicator, quits them or stops them starting at login, and hands everything to the service.
 - **Account** — sign in (device code flow driven from the window), sign out, storage summary.
 - **Folders and sync mode** — sync folder, two-way or download-only modes, config and token files.
 - **Excluded folders** — pick or type folders the daemon must skip.
@@ -103,6 +108,9 @@ yandexdisk unpublish PATH
 yandexdisk repair             list files the server keeps refusing
 yandexdisk repair --all       re-upload all of them from scratch (or name the files)
 yandexdisk repair --restore   put back files parked by an interrupted repair
+yandexdisk service install    run the daemon as a systemd user service (status, start, stop,
+                              restart, disable, remove, logs, linger on|off)
+yandexdisk shortcuts create   desktop shortcuts: folder, app, service (or remove)
 yandexdisk login              sign in from the terminal
 yandexdisk doctor             diagnostics report
 yandexdisk open | web         open the folder or the web disk

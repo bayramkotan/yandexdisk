@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBo
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QRadioButton,
                                QSpinBox, QWidget)
 
-from ... import autostart, icons, ydconfig
+from ... import autostart, icons, service, shortcuts, ydconfig
 from ...daemon import find_binary
 from ...status import format_size
 from ..widgets import Page, button, label, row
@@ -76,13 +76,52 @@ class GeneralPage(Page):
         self.cb_autostart.setChecked(autostart.is_enabled())
         self.cb_autostart.toggled.connect(self._autostart)
         s.addWidget(self.cb_autostart)
-        s.addWidget(_check(ctx, "start_daemon_on_launch", "Start sync when the app opens"))
+        self.cb_service = QCheckBox("Run Yandex Disk as a service when the system starts (systemd)")
+        self.cb_service.setToolTip("The daemon starts with the system and keeps syncing without the tray app. "
+                                   "Details on the Background service page.")
+        self.cb_service.clicked.connect(self._service)
+        b_svc = button("Service details", kind="Flat")
+        b_svc.clicked.connect(lambda: ctx.show_page("service"))
+        s.addLayout(row(self.cb_service, b_svc))
+        self.cb_daemon = _check(ctx, "start_daemon_on_launch", "Start sync when the app opens")
+        s.addWidget(self.cb_daemon)
         s.addWidget(_check(ctx, "stop_daemon_on_quit", "Stop sync when I quit the app"))
         s.addWidget(_check(ctx, "confirm_quit", "Ask before quitting"))
         self.menu_entry = label("", "Muted")
         b_menu = button("Add to application menu", "window")
         b_menu.clicked.connect(self._menu_entry)
         s.addLayout(row(b_menu, 10, self.menu_entry))
+
+        s = self.section("Desktop shortcuts", f"Shortcuts are placed in {shortcuts.desktop_dir()}.")
+        self.sc = {}
+        for kind, text in [("folder", "Yandex Disk folder"), ("app", "Yandex Disk control center"),
+                           ("service", "Background service page")]:
+            cb = QCheckBox(text)
+            cb.setChecked(shortcuts.exists(kind))
+            cb.clicked.connect(lambda on, k=kind: self._shortcut(k, on))
+            self.sc[kind] = cb
+            s.addWidget(cb)
+
+        s = self.section("Automatic repair",
+                         "When the Yandex server keeps refusing a file, sync stops in error until the file is "
+                         "re-uploaded from scratch. Let the app do that for you.")
+        s.addWidget(_check(ctx, "auto_repair", "Re-upload stuck files automatically"))
+        f = _form()
+        self.ar_after = QSpinBox()
+        self.ar_after.setRange(1, 50)
+        self.ar_after.setSuffix(" times")
+        self.ar_after.setValue(int(ctx.settings["auto_repair_after"]))
+        self.ar_after.valueChanged.connect(lambda v: ctx.settings.set("auto_repair_after", int(v)))
+        self.ar_cool = QSpinBox()
+        self.ar_cool.setRange(5, 1440)
+        self.ar_cool.setSingleStep(5)
+        self.ar_cool.setSuffix(" min")
+        self.ar_cool.setValue(int(ctx.settings["auto_repair_cooldown"]))
+        self.ar_cool.valueChanged.connect(lambda v: ctx.settings.set("auto_repair_cooldown", int(v)))
+        f.addRow("Start when a file has failed", self.ar_after)
+        f.addRow("Try the same file again after", self.ar_cool)
+        s.addLayout(f)
+        s.addWidget(_check(ctx, "auto_repair_notify", "Tell me when an automatic repair runs"))
 
         s = self.section("Tray icon")
         f = _form()
@@ -132,6 +171,7 @@ class GeneralPage(Page):
         f.addRow("Keep activity entries", self.hist)
         s.addLayout(f)
 
+        ctx.serviceChanged.connect(lambda _s: self.on_show())
         s = self.section("Daemon program", "Leave empty to use yandex-disk from your PATH.")
         self.binary = QLineEdit(ctx.settings["binary"])
         self.binary.setPlaceholderText(find_binary("") or "yandex-disk not found on PATH")
@@ -143,6 +183,32 @@ class GeneralPage(Page):
     def _autostart(self, on: bool):
         autostart.set_enabled(on)
         self.ctx.settings.set("autostart", on)
+
+    def on_show(self):
+        st = self.ctx.service_state
+        self.cb_service.setEnabled(st.available)
+        self.cb_service.setChecked(st.installed and st.enabled)
+        self.cb_daemon.setEnabled(not (st.installed and st.enabled))
+        for k, cb in self.sc.items():
+            cb.setChecked(shortcuts.exists(k))
+
+    def _service(self, on: bool):
+        err = self.ctx.set_service(on)
+        if err:
+            QMessageBox.warning(self, "Background service", err)
+        self.on_show()
+
+    def _shortcut(self, kind: str, on: bool):
+        try:
+            if on:
+                p = shortcuts.create(kind, self.ctx.sync_dir())
+                self.ctx.log("info", f"Desktop shortcut created: {p}")
+            else:
+                shortcuts.remove(kind)
+                self.ctx.log("info", f"Desktop shortcut removed: {kind}")
+        except OSError as e:
+            QMessageBox.warning(self, "Desktop shortcuts", str(e))
+        self.on_show()
 
     def _menu_entry(self):
         path = autostart.install_menu_entry()

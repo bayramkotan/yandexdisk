@@ -140,15 +140,21 @@ def run_checks(settings) -> list[Check]:
                             f"{sync_dir} will be created, or pick another folder.",
                             fix=f'mkdir -p "{sync_dir}"', action="open_folders"))
 
-    # 5. exclusions point at real folders
-    missing = [d for d in cfg.exclude_dirs if not (sync_dir / d).exists()]
+    # 5. exclusions
     if cfg.exclude_dirs:
-        if missing:
-            checks.append(Check("exclude", "Some excluded folders do not exist", INFO,
-                                "Not found: " + ", ".join(missing), action="open_exclusions"))
+        raw = ""
+        for line in getattr(cfg, "_lines", []):
+            if line.strip().startswith("exclude-dirs"):
+                raw = line.partition("=")[2].strip().strip('"')
+        spaced = [d for d in raw.split(",") if d and d != d.strip()]
+        if spaced:
+            checks.append(Check("exclude", "Excluded folders are written with spaces after the commas", WARN,
+                                f"exclude-dirs=\"{raw}\". The daemon may read \" Tools\" with its leading space "
+                                "and keep syncing the folder. Saving the list writes it without spaces.",
+                                action="normalize_excludes"))
         else:
             checks.append(Check("exclude", f"{len(cfg.exclude_dirs)} folders excluded", OK,
-                                ", ".join(cfg.exclude_dirs)))
+                                ", ".join(cfg.exclude_dirs) + " (not kept on this computer)"))
 
     # 6. daemon state
     st = parse_status("", 0)

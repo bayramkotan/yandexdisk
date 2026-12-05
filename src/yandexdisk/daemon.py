@@ -14,6 +14,7 @@ from . import status as S
 from .status import DaemonStatus, parse_status
 
 URL_RE = re.compile(r"https?://\S+")
+SERVICE_UNIT = "yandexdisk-daemon.service"
 
 Callback = Callable[[int, str], None]
 
@@ -45,6 +46,7 @@ class Daemon(QObject):
         self._status_proc: QProcess | None = None
         self._running_cmds: set[QProcess] = set()
         self._pending_state: str | None = None
+        self.use_service = lambda: False      # set by the app: True when systemd runs the daemon
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
 
@@ -66,8 +68,9 @@ class Daemon(QObject):
         env.insert("LANGUAGE", "C")
         return env
 
-    def _spawn(self, args: list[str], cb: Callback | None, name: str, user: bool = True) -> QProcess | None:
-        binary = self.binary
+    def _spawn(self, args: list[str], cb: Callback | None, name: str, user: bool = True,
+               program: str | None = None) -> QProcess | None:
+        binary = program or self.binary
         if not binary:
             self._set_status(DaemonStatus(state=S.MISSING))
             if cb:
@@ -82,8 +85,9 @@ class Daemon(QObject):
             out = bytes(proc.readAll()).decode("utf-8", errors="replace").strip()
             self._running_cmds.discard(proc)
             if user:
+                shown = "yandex-disk" if program is None else os.path.basename(program)
                 self.logged.emit("info" if code == 0 else "error",
-                                 f"$ yandex-disk {' '.join(args)}  → exit {code}" + (f"\n{out}" if out else ""))
+                                 f"$ {shown} {' '.join(args)}  → exit {code}" + (f"\n{out}" if out else ""))
                 self.busyChanged.emit(bool(self._running_cmds))
                 self.commandFinished.emit(name, code, out)
             if cb:
@@ -176,16 +180,31 @@ class Daemon(QObject):
             QTimer.singleShot(600, self.refresh)
             if cb:
                 cb(code, out)
-        self._spawn(["start", *self._config_args()], done, "start")
+        if self.use_service():
+            self._spawn(["--user", "start", SERVICE_UNIT], done, "start", program=shutil.which("systemctl"))
+        else:
+            self._spawn(["start", *self._config_args()], done, "start")
 
     def stop(self, cb: Callback | None = None) -> None:
         def done(code, out):
             QTimer.singleShot(300, self.refresh)
             if cb:
                 cb(code, out)
-        self._spawn(["stop"], done, "stop")
+        if self.use_service():
+            self._spawn(["--user", "stop", SERVICE_UNIT], done, "stop", program=shutil.which("systemctl"))
+        else:
+            self._spawn(["stop"], done, "stop")
 
     def restart(self, cb: Callback | None = None) -> None:
+        if self.use_service():
+            self._pending_state = S.STARTING
+
+            def done(code, out):
+                QTimer.singleShot(1500, self.refresh)
+                if cb:
+                    cb(code, out)
+            self._spawn(["--user", "restart", SERVICE_UNIT], done, "restart", program=shutil.which("systemctl"))
+            return
         def after_stop(code, out):
             QTimer.singleShot(800, lambda: self.start(cb))
         self.stop(after_stop)

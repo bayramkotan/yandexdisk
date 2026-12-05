@@ -13,7 +13,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
-from . import __version__, icons, repair, theme, ydconfig
+from . import __version__, icons, repair, service, theme, ydconfig
 from . import status as S
 from .daemon import Daemon
 from .settings import LOG_FILE, History, Published, Settings
@@ -41,6 +41,7 @@ class Context(QObject):
     accountChanged = Signal()
     diagnosticsDone = Signal(int, int)
     stuckChanged = Signal(list)
+    serviceChanged = Signal(object)
 
     def __init__(self, app: QApplication):
         super().__init__()
@@ -56,6 +57,11 @@ class Context(QObject):
         self.daemon.statusChanged.connect(self._on_status)
         self.daemon.stateChanged.connect(self._on_state)
         self.daemon.commandFinished.connect(self._on_command)
+        self.service_state = service.state()
+        self.daemon.use_service = lambda: self.service_state.installed and self.service_state.enabled
+        self._svc_timer = QTimer(self)
+        self._svc_timer.timeout.connect(self.refresh_service)
+        self._auto_tried: dict[str, float] = {}
         self.stuck: list = []
         self._stuck_checked = 0.0
         self._stuck_key = ""
@@ -93,6 +99,7 @@ class Context(QObject):
         self.log("info", f"yandexdisk {__version__} started")
         QTimer.singleShot(4000, self._check_leftovers)
         self.daemon.start_polling()
+        self._svc_timer.start(15000)
         if self.settings["start_daemon_on_launch"]:
             QTimer.singleShot(1500, self._autostart_daemon)
         if not hidden or page:
@@ -128,9 +135,74 @@ class Context(QObject):
             if found:
                 self.log("warn", f"{len(found)} stuck files: " + ", ".join(f.path for f in found[:5]))
         self.stuckChanged.emit(found)
+        self._maybe_auto_repair(found)
+
+    # ---------------------------------------------------------- auto repair
+    def _maybe_auto_repair(self, found: list):
+        s = self.settings
+        if not s["auto_repair"] or not found or self.repairer.running:
+            return
+        st = self.daemon.status
+        if st.state != S.ERROR or not st.running:
+            return
+        now = time.time()
+        cooldown = float(s["auto_repair_cooldown"]) * 60
+        after = int(s["auto_repair_after"])
+        picks = [f.path for f in found
+                 if f.exists and (f.attempts >= after or (f.current and f.attempts == 0))
+                 and now - self._auto_tried.get(f.path, 0) > cooldown]
+        if not picks:
+            return
+        for p in picks:
+            self._auto_tried[p] = now
+        self.log("info", f"Automatic repair: re-uploading {len(picks)} stuck files")
+        if s["auto_repair_notify"]:
+            self.notify("Yandex Disk", f"Re-uploading {len(picks)} stuck file{'s' if len(picks) != 1 else ''} "
+                                       "automatically.")
+        err = self.repairer.start(picks)
+        if err:
+            self.log("warn", f"Automatic repair did not start: {err}")
+
+    # -------------------------------------------------------------- service
+    def refresh_service(self):
+        old = self.service_state
+        self.service_state = service.state()
+        n = self.service_state
+        if (old.active, old.enabled, old.installed, old.linger) != (n.active, n.enabled, n.installed, n.linger):
+            self.serviceChanged.emit(n)
+
+    def set_service(self, on: bool) -> str:
+        """Run the daemon under systemd (on) or from this app (off). Returns an error text or ''."""
+        if not service.available():
+            return "systemd user services are not available on this system."
+        if on:
+            binary = self.daemon.binary
+            if not binary:
+                return "yandex-disk is not installed."
+            if self.daemon.status.running and not self.service_state.running:
+                # hand the running daemon over to systemd
+                import subprocess
+                subprocess.run([binary, "stop"], capture_output=True, timeout=30,
+                               env=dict(os.environ, LC_ALL="C"))
+            cfg = os.path.expanduser(self.settings["config_path"])
+            ok, out = service.install(binary, cfg if os.path.isfile(cfg) else "")
+            if not ok:
+                return out
+            ok, out = service.enable(now=True)
+            self.log("info" if ok else "error", f"Service enabled: {out}" if ok else f"Could not enable service: {out}")
+        else:
+            ok, out = service.disable(now=True)
+            self.log("info" if ok else "error", "Service disabled" if ok else f"Could not disable service: {out}")
+            if ok and self.settings["start_daemon_on_launch"]:
+                QTimer.singleShot(1500, lambda: self.daemon.start())
+        self.refresh_service()
+        QTimer.singleShot(1500, self.daemon.refresh)
+        return "" if ok else out
 
     def _autostart_daemon(self):
         st = self.daemon.status.state
+        if self.daemon.use_service():
+            return          # systemd starts the daemon
         if st == S.STOPPED and self.signed_in() and self.load_ydconfig().exists:
             self.log("info", "Starting the daemon (start sync when the app opens is on)")
             self.daemon.start()
@@ -383,6 +455,16 @@ def run_gui(hidden: bool = False, page: str | None = None) -> int:
 
     if send_to_running(f"show:{page or ''}" if (page or not hidden) else "noop"):
         return 0
+    import fcntl
+    from .settings import STATE_DIR
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE_DIR / "app.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("yandexdisk is already running.", file=sys.stderr)
+        return 0
+    app._yd_lock = lock
     QLocalServer.removeServer(SERVER_NAME)
     server = QLocalServer()
     server.listen(SERVER_NAME)

@@ -41,6 +41,13 @@ DEFAULTS: dict[str, Any] = {
     "window_geometry": "",
     "last_page": "overview",
     "show_hidden_in_activity": False,
+    "auto_repair": False,               # re-upload stuck files without asking
+    "auto_repair_after": 2,             # ... once a file has failed this many times
+    "auto_repair_cooldown": 60,         # minutes before the same file is tried again
+    "auto_repair_notify": True,
+    "shortcut_folder": False,
+    "shortcut_app": False,
+    "shortcut_service": False,
 }
 
 

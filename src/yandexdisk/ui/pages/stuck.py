@@ -34,6 +34,13 @@ class StuckPage(Page):
         lh.addWidget(b_restore)
         self.body.addWidget(self.leftover)
 
+        from PySide6.QtWidgets import QCheckBox
+        self.cb_auto = QCheckBox("Re-upload stuck files automatically")
+        self.cb_auto.setChecked(bool(ctx.settings["auto_repair"]))
+        self.cb_auto.toggled.connect(lambda v: ctx.settings.set("auto_repair", bool(v)))
+        b_more = button("Repair settings", kind="Flat")
+        b_more.clicked.connect(lambda: ctx.show_page("general"))
+        self.body.addLayout(row(self.cb_auto, b_more))
         self.summary = label("", "StatValue")
         self.body.addWidget(self.summary)
         self.table = QTableWidget(0, 4)
@@ -88,6 +95,7 @@ class StuckPage(Page):
 
     # ------------------------------------------------------------------ data
     def on_show(self):
+        self.cb_auto.setChecked(bool(self.ctx.settings["auto_repair"]))
         self.ctx.refresh_stuck(force=True)
 
     def reload(self, stuck=None):

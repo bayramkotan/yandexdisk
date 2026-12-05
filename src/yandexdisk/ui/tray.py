@@ -13,6 +13,7 @@ from ..status import format_size
 
 SETTINGS_ENTRIES = [
     ("general", "General", "general"),
+    ("service", "Background service", "restart"),
     ("account", "Account", "account"),
     ("folders", "Folders and sync mode", "folder"),
     ("exclusions", "Excluded folders", "exclude"),
