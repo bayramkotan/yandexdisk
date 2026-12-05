@@ -32,6 +32,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
       - name: Install
         run: python -m pip install --upgrade pip && pip install ".[test]"
+      - name: npm launcher syntax
+        run: node --check npm/bin/yandexdisk.js
       - name: Tests
         env:
           QT_QPA_PLATFORM: offscreen
@@ -53,8 +55,10 @@ jobs:
         run: |
           TAG="${{ inputs.version || github.ref_name }}"
           PKG=$(python -c "import re;print(re.search(r'__version__ = \"(.+?)\"', open('src/yandexdisk/__init__.py').read()).group(1))")
-          echo "tag=$TAG package=$PKG"
+          NPM=$(python -c "import json;print(json.load(open('npm/package.json'))['version'])")
+          echo "tag=$TAG python=$PKG npm=$NPM"
           test "${TAG#v}" = "$PKG"
+          test "${TAG#v}" = "$NPM"
       - name: Build sdist and wheel
         run: python -m pip install build && python -m build
       - uses: actions/upload-artifact@v4
@@ -83,3 +87,24 @@ jobs:
           name: ${{ inputs.version || github.ref_name }}
           generate_release_notes: true
           files: dist/*
+
+  npm:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish to npm
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "::error::NPM_TOKEN secret is missing"; exit 1; fi
+          V=$(node -p "require('./package.json').version")
+          if npm view "yandexdisk@$V" version >/dev/null 2>&1; then echo "yandexdisk@$V is already on npm"; exit 0; fi
+          npm publish --access public --provenance

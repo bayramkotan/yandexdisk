@@ -24,6 +24,8 @@ files, share public links, edit excluded folders and the proxy, sign in, and fin
    pip install yandexdisk
    # on distributions that protect the system Python (Arch, CachyOS, Debian 12+):
    pip install --break-system-packages yandexdisk
+   # or through npm (installs the Python package on first run):
+   npm install -g yandexdisk
    ```
 
 3. Start it.

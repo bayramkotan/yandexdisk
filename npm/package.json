@@ -1,0 +1,24 @@
+{
+  "name": "yandexdisk",
+  "version": "0.0.2",
+  "description": "System tray control center for the Yandex Disk console client on Linux",
+  "keywords": ["yandex", "yandex-disk", "cloud", "sync", "tray", "linux"],
+  "homepage": "https://github.com/bayramkotan/yandexdisk",
+  "bugs": "https://github.com/bayramkotan/yandexdisk/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bayramkotan/yandexdisk.git",
+    "directory": "npm"
+  },
+  "license": "MIT",
+  "author": "Bayram Kotan",
+  "bin": {
+    "yandexdisk": "bin/yandexdisk.js",
+    "yd": "bin/yandexdisk.js"
+  },
+  "files": ["bin/", "README.md", "LICENSE"],
+  "os": ["linux"],
+  "engines": {
+    "node": ">=16"
+  }
+}
