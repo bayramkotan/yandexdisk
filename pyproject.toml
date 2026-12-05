@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yandexdisk"
-version = "0.0.9"
+version = "0.1.0"
 description = "System tray control center for the Yandex Disk console client on Linux"
 readme = "README.md"
 license = "MIT"
