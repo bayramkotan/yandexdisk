@@ -1,0 +1,293 @@
+"""Diagnostics, command console / log, about."""
+from __future__ import annotations
+
+import json
+import shlex
+import threading
+import time
+import urllib.request
+
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QFont, QTextCursor
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QVBoxLayout, QWidget)
+
+from ... import __version__, diagnostics, icons
+from ...settings import LOG_FILE
+from ..widgets import Page, button, label, row
+
+LEVEL_ICON = {diagnostics.OK: "check", diagnostics.WARN: "warn", diagnostics.FAIL: "fail", diagnostics.INFO: "info"}
+
+
+class _Bridge(QObject):
+    done = Signal(object)
+
+
+class DiagnosticsPage(Page):
+    key = "diagnostics"
+    title = "Diagnostics"
+    lead = "Checks the daemon, sign-in, folders, network and system limits, and tells you how to fix what fails."
+    icon_name = "diagnostics"
+
+    def build(self):
+        self.b_run = button("Run checks", "diagnostics", "Primary")
+        self.b_run.clicked.connect(self.run)
+        b_copy = button("Copy report", "copy")
+        b_copy.clicked.connect(lambda: self.ctx.copy(diagnostics.report(self.checks), "Report copied"))
+        self.summary = label("", "Muted")
+        self.body.addLayout(row(self.b_run, b_copy, 12, self.summary))
+        self.list_box = QVBoxLayout()
+        self.list_box.setSpacing(0)
+        self.body.addSpacing(8)
+        self.body.addLayout(self.list_box)
+        self.checks: list = []
+        self._bridge = _Bridge()
+        self._bridge.done.connect(self._show)
+        self._ran = False
+
+    def on_show(self):
+        if not self._ran:
+            self.run()
+
+    def run(self):
+        self._ran = True
+        self.b_run.setEnabled(False)
+        self.summary.setText("Checking…")
+        threading.Thread(target=lambda: self._bridge.done.emit(diagnostics.run_checks(self.ctx.settings)),
+                         daemon=True).start()
+
+    def _show(self, checks):
+        self.checks = checks
+        self.b_run.setEnabled(True)
+        while self.list_box.count():
+            it = self.list_box.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        c = self.ctx.colors
+        color = {diagnostics.OK: c["ok"], diagnostics.WARN: c["warn"], diagnostics.FAIL: c["err"],
+                 diagnostics.INFO: c["muted"]}
+        for chk in checks:
+            w = QWidget()
+            g = QGridLayout(w)
+            g.setContentsMargins(0, 12, 0, 12)
+            g.setHorizontalSpacing(12)
+            ic = QLabel()
+            ic.setPixmap(icons.icon(LEVEL_ICON[chk.level], color[chk.level], 20).pixmap(20, 20))
+            g.addWidget(ic, 0, 0, Qt.AlignTop)
+            g.addWidget(label(chk.title, "StatValue"), 0, 1)
+            g.addWidget(label(chk.detail, "Muted", wrap=True, select=True), 1, 1)
+            if chk.fix:
+                fix = QLineEdit(chk.fix)
+                fix.setReadOnly(True)
+                fix.setCursorPosition(0)
+                fix.setObjectName("Mono")
+                cp = button("Copy", "copy")
+                cp.clicked.connect(lambda _=False, t=chk.fix: self.ctx.copy(t, "Command copied"))
+                g.addLayout(row(fix, cp, stretch_last=True), 2, 1)
+            if chk.action:
+                text = {"login": "Sign in", "open_folders": "Open folder settings", "start": "Start sync",
+                        "open_network": "Open network settings", "open_exclusions": "Open exclusions",
+                        "install": "How to install"}.get(chk.action, "Fix")
+                b = button(text)
+                b.clicked.connect(lambda _=False, a=chk.action: self._action(a))
+                g.addWidget(b, 0, 2, 2, 1, Qt.AlignTop)
+            g.setColumnStretch(1, 1)
+            self.list_box.addWidget(w)
+            line = QFrame()
+            line.setObjectName("Rule")
+            self.list_box.addWidget(line)
+        fails = sum(1 for c_ in checks if c_.level == diagnostics.FAIL)
+        warns = sum(1 for c_ in checks if c_.level == diagnostics.WARN)
+        when = time.strftime("%H:%M:%S")
+        if fails or warns:
+            self.summary.setText(f"{fails} problems, {warns} warnings, checked at {when}")
+        else:
+            self.summary.setText(f"No problems found, checked at {when}")
+        self.ctx.diagnosticsDone.emit(fails, warns)
+
+    def _action(self, a: str):
+        ctx = self.ctx
+        if a == "login":
+            ctx.login()
+        elif a == "start":
+            ctx.daemon.start()
+        elif a == "open_folders":
+            ctx.show_page("folders")
+        elif a == "open_network":
+            ctx.show_page("network")
+        elif a == "open_exclusions":
+            ctx.show_page("exclusions")
+        elif a == "install":
+            ctx.open_url("https://yandex.com/support/disk-desktop-linux/")
+
+
+class ConsolePage(Page):
+    key = "console"
+    title = "Commands and log"
+    lead = "Run any yandex-disk command and read everything the app and the daemon have reported."
+    icon_name = "log"
+
+    def build(self):
+        ctx = self.ctx
+        s = self.section("Daemon commands")
+        quick = [("start", "Start", "play"), ("stop", "Stop", "stop"), ("status", "Status", "info"),
+                 ("sync", "Sync", "sync"), ("--version", "Version", "about"), ("--help", "Help", "log")]
+        btns = []
+        for args, text, ic in quick:
+            b = button(text, ic)
+            b.clicked.connect(lambda _=False, a=args: self.run(a))
+            btns.append(b)
+        b_pub = button("Publish…", "link")
+        b_pub.clicked.connect(self._publish)
+        b_unpub = button("Unpublish…", "minus")
+        b_unpub.clicked.connect(self._unpublish)
+        s.addLayout(row(*btns, b_pub, b_unpub))
+        self.cmd = QLineEdit()
+        self.cmd.setObjectName("Mono")
+        self.cmd.setPlaceholderText("Arguments for yandex-disk, for example: status")
+        self.cmd.returnPressed.connect(lambda: self.run(self.cmd.text()))
+        b_run = button("Run", "play", "Primary")
+        b_run.clicked.connect(lambda: self.run(self.cmd.text()))
+        s.addLayout(row(QLabel("yandex-disk"), self.cmd, b_run, stretch_last=True))
+
+        s = self.section("Log")
+        self.level = QComboBox()
+        self.level.addItems(["Everything", "Errors and warnings", "Errors only"])
+        self.level.currentIndexChanged.connect(self.reload)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filter")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(self.reload)
+        b_clear = button("Clear", "trash")
+        b_clear.clicked.connect(self._clear)
+        b_save = button("Save as", "file")
+        b_save.clicked.connect(self._save)
+        b_file = button("Open log file", "external")
+        b_file.clicked.connect(lambda: ctx.open_item(str(LOG_FILE)))
+        s.addLayout(row(self.level, self.filter, b_clear, b_save, b_file, stretch_last=True))
+        self.view = QPlainTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setObjectName("Mono")
+        f = QFont("monospace")
+        f.setStyleHint(QFont.Monospace)
+        f.setPointSizeF(9.5)
+        self.view.setFont(f)
+        self.view.setMinimumHeight(380)
+        self.view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        s.addWidget(self.view)
+        ctx.logAdded.connect(self._append)
+        self.reload()
+
+    def run(self, text: str):
+        try:
+            args = shlex.split(text.strip())
+        except ValueError as e:
+            self.ctx.log("error", f"Cannot parse arguments: {e}")
+            return
+        if not args:
+            return
+        if args[0] in ("setup", "token"):
+            self.ctx.log("warn", f"'{args[0]}' is interactive. Use Account → Sign in or the settings pages instead.")
+            if args[0] == "token":
+                self.ctx.login()
+            return
+        self.ctx.daemon.run_raw(args)
+
+    def _publish(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Publish", self.ctx.sync_dir())
+        if p:
+            self.ctx.publish_path(p)
+
+    def _unpublish(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Unpublish", self.ctx.sync_dir())
+        if p:
+            self.ctx.unpublish_path(p)
+
+    def _ok(self, entry) -> bool:
+        lvl = self.level.currentIndex()
+        if lvl == 1 and entry[1] not in ("warn", "error"):
+            return False
+        if lvl == 2 and entry[1] != "error":
+            return False
+        q = self.filter.text().strip().lower()
+        return not q or q in entry[2].lower()
+
+    def _fmt(self, entry) -> str:
+        t, lvl, msg = entry
+        return f"{time.strftime('%H:%M:%S', time.localtime(t))}  {lvl.upper():5}  {msg}"
+
+    def reload(self):
+        self.view.setPlainText("\n".join(self._fmt(e) for e in self.ctx.logs if self._ok(e)))
+        self.view.moveCursor(QTextCursor.End)
+
+    def _append(self, entry):
+        if self._ok(entry):
+            self.view.appendPlainText(self._fmt(entry))
+
+    def _clear(self):
+        self.ctx.logs.clear()
+        self.reload()
+
+    def _save(self):
+        p, _ = QFileDialog.getSaveFileName(self, "Save log", "yandexdisk-log.txt")
+        if p:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(self.view.toPlainText())
+
+
+class AboutPage(Page):
+    key = "about"
+    title = "About"
+    lead = "A tray control center for the official Yandex Disk console client on Linux."
+    icon_name = "about"
+
+    def build(self):
+        ctx = self.ctx
+        s = self.section("Versions")
+        self.versions = label("", wrap=True, select=True)
+        s.addWidget(self.versions)
+        s = self.section("Updates")
+        self.update_lbl = label("", "Muted", wrap=True)
+        b_check = button("Check for updates", "sync")
+        b_check.clicked.connect(self._check)
+        s.addLayout(row(b_check, 10, self.update_lbl))
+        cmd = QLineEdit("yandexdisk update")
+        cmd.setReadOnly(True)
+        cmd.setObjectName("Mono")
+        cp = button("Copy", "copy")
+        cp.clicked.connect(lambda: ctx.copy(cmd.text(), "Command copied"))
+        s.addLayout(row(cmd, cp, stretch_last=True))
+        s = self.section("Links")
+        for text, url in [("Source code on GitHub", "https://github.com/bayramkotan/yandexdisk"),
+                          ("Package on PyPI", "https://pypi.org/project/yandexdisk/"),
+                          ("Yandex Disk for Linux help", "https://yandex.com/support/disk-desktop-linux/")]:
+            b = button(text, kind="Flat")
+            b.clicked.connect(lambda _=False, u=url: ctx.open_url(u))
+            s.addLayout(row(b))
+        s.addWidget(label("This app is not made by Yandex. It runs the official yandex-disk program "
+                          "and shows what it reports. Released under the MIT license.", "Faint", wrap=True))
+        self._bridge = _Bridge()
+        self._bridge.done.connect(self.update_lbl.setText)
+
+    def on_show(self):
+        import platform
+        from PySide6 import __version__ as pyside
+        self.versions.setText(f"yandexdisk {__version__}\n"
+                              f"yandex-disk daemon {self.ctx.daemon.version or 'not found'}\n"
+                              f"Python {platform.python_version()}, PySide6 {pyside}")
+
+    def _check(self):
+        self.update_lbl.setText("Checking PyPI…")
+
+        def work():
+            try:
+                with urllib.request.urlopen("https://pypi.org/pypi/yandexdisk/json", timeout=8) as r:
+                    latest = json.load(r)["info"]["version"]
+                if latest == __version__:
+                    msg = f"You have the latest version, {__version__}."
+                else:
+                    msg = f"Version {latest} is available. You have {__version__}."
+            except Exception as e:  # noqa: BLE001
+                msg = f"Could not reach PyPI: {e}"
+            self._bridge.done.emit(msg)
+        threading.Thread(target=work, daemon=True).start()

@@ -1,0 +1,517 @@
+"""Pages that change app settings or the daemon's config.cfg."""
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QRadioButton,
+                               QSpinBox, QWidget)
+
+from ... import autostart, icons, ydconfig
+from ...daemon import find_binary
+from ...status import format_size
+from ..widgets import Page, button, label, row
+
+
+def _check(ctx, key: str, text: str, hint: str = "") -> QCheckBox:
+    cb = QCheckBox(text)
+    cb.setChecked(bool(ctx.settings[key]))
+    cb.toggled.connect(lambda v: ctx.settings.set(key, bool(v)))
+    if hint:
+        cb.setToolTip(hint)
+    return cb
+
+
+def _form() -> QFormLayout:
+    f = QFormLayout()
+    f.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    f.setHorizontalSpacing(18)
+    f.setVerticalSpacing(10)
+    f.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+    return f
+
+
+class ConfigPage(Page):
+    """A page that edits config.cfg and offers Apply / Revert."""
+
+    def apply_bar(self):
+        self.applied = label("", "Muted")
+        b_revert = button("Revert")
+        b_revert.clicked.connect(self.load)
+        b_apply = button("Apply", "check", "Primary")
+        b_apply.clicked.connect(self._apply)
+        self.body.addSpacing(16)
+        self.body.addLayout(row(b_apply, b_revert, 12, self.applied))
+
+    def _apply(self):
+        cfg = self.ctx.load_ydconfig()
+        self.store(cfg)
+        self.ctx.save_ydconfig(cfg)
+        self.applied.setText(f"Saved to {cfg.path} at {time.strftime('%H:%M')}")
+
+    def load(self):  # override
+        pass
+
+    def store(self, cfg):  # override
+        pass
+
+    def on_show(self):
+        self.load()
+
+
+# ------------------------------------------------------------------- General
+class GeneralPage(Page):
+    key = "general"
+    title = "General"
+    lead = "How the app starts, how the tray icon behaves and how often it checks the daemon."
+    icon_name = "general"
+
+    def build(self):
+        ctx = self.ctx
+        s = self.section("Startup")
+        self.cb_autostart = QCheckBox("Open Yandex Disk when I log in")
+        self.cb_autostart.setChecked(autostart.is_enabled())
+        self.cb_autostart.toggled.connect(self._autostart)
+        s.addWidget(self.cb_autostart)
+        s.addWidget(_check(ctx, "start_daemon_on_launch", "Start sync when the app opens"))
+        s.addWidget(_check(ctx, "stop_daemon_on_quit", "Stop sync when I quit the app"))
+        s.addWidget(_check(ctx, "confirm_quit", "Ask before quitting"))
+        self.menu_entry = label("", "Muted")
+        b_menu = button("Add to application menu", "window")
+        b_menu.clicked.connect(self._menu_entry)
+        s.addLayout(row(b_menu, 10, self.menu_entry))
+
+        s = self.section("Tray icon")
+        f = _form()
+        self.left = QComboBox()
+        self.left.addItem("Open the control center", "window")
+        self.left.addItem("Show the menu", "menu")
+        self.left.addItem("Sync now", "sync")
+        self.left.setCurrentIndex(max(0, self.left.findData(ctx.settings["left_click"])))
+        self.left.currentIndexChanged.connect(lambda: ctx.settings.set("left_click", self.left.currentData()))
+        self.middle = QComboBox()
+        self.middle.addItem("Sync now", "sync")
+        self.middle.addItem("Open the Yandex Disk folder", "folder")
+        self.middle.addItem("Do nothing", "none")
+        self.middle.setCurrentIndex(max(0, self.middle.findData(ctx.settings["middle_click"])))
+        self.middle.currentIndexChanged.connect(lambda: ctx.settings.set("middle_click", self.middle.currentData()))
+        self.recent = QSpinBox()
+        self.recent.setRange(0, 30)
+        self.recent.setValue(int(ctx.settings["recent_in_menu"]))
+        self.recent.valueChanged.connect(lambda v: ctx.settings.set("recent_in_menu", int(v)))
+        f.addRow("Left click", self.left)
+        f.addRow("Middle click", self.middle)
+        f.addRow("Recent items in menu", self.recent)
+        s.addLayout(f)
+        s.addWidget(label("Some desktops (KDE Plasma, GNOME with AppIndicator) always show the menu on "
+                          "right click and may ignore middle click.", "Faint", wrap=True))
+
+        s = self.section("Status checks")
+        f = _form()
+        self.poll = QDoubleSpinBox()
+        self.poll.setRange(1, 300)
+        self.poll.setSuffix(" s")
+        self.poll.setValue(float(ctx.settings["poll_interval"]))
+        self.poll.valueChanged.connect(lambda v: ctx.settings.set("poll_interval", float(v)))
+        self.poll_busy = QDoubleSpinBox()
+        self.poll_busy.setRange(0.5, 60)
+        self.poll_busy.setSingleStep(0.5)
+        self.poll_busy.setSuffix(" s")
+        self.poll_busy.setValue(float(ctx.settings["poll_interval_busy"]))
+        self.poll_busy.valueChanged.connect(lambda v: ctx.settings.set("poll_interval_busy", float(v)))
+        self.hist = QSpinBox()
+        self.hist.setRange(50, 10000)
+        self.hist.setSingleStep(50)
+        self.hist.setValue(int(ctx.settings["history_limit"]))
+        self.hist.valueChanged.connect(self._hist_limit)
+        f.addRow("Check every", self.poll)
+        f.addRow("While syncing, check every", self.poll_busy)
+        f.addRow("Keep activity entries", self.hist)
+        s.addLayout(f)
+
+        s = self.section("Daemon program", "Leave empty to use yandex-disk from your PATH.")
+        self.binary = QLineEdit(ctx.settings["binary"])
+        self.binary.setPlaceholderText(find_binary("") or "yandex-disk not found on PATH")
+        self.binary.editingFinished.connect(lambda: ctx.settings.set("binary", self.binary.text().strip()))
+        b = button("Browse")
+        b.clicked.connect(self._browse_binary)
+        s.addLayout(row(self.binary, b, stretch_last=True))
+
+    def _autostart(self, on: bool):
+        autostart.set_enabled(on)
+        self.ctx.settings.set("autostart", on)
+
+    def _menu_entry(self):
+        path = autostart.install_menu_entry()
+        self.menu_entry.setText(f"Added: {path}")
+
+    def _hist_limit(self, v):
+        self.ctx.settings.set("history_limit", int(v))
+        self.ctx.history.limit = int(v)
+
+    def _browse_binary(self):
+        p, _ = QFileDialog.getOpenFileName(self, "yandex-disk program", "/usr/bin")
+        if p:
+            self.binary.setText(p)
+            self.ctx.settings.set("binary", p)
+
+
+# ------------------------------------------------------------------- Account
+class AccountPage(Page):
+    key = "account"
+    title = "Account"
+    lead = "The Yandex account this computer syncs with."
+    icon_name = "account"
+
+    def build(self):
+        ctx = self.ctx
+        s = self.section("Sign-in")
+        self.state = label("", "StatValue")
+        self.detail = label("", "Muted", wrap=True, select=True)
+        s.addWidget(self.state)
+        s.addWidget(self.detail)
+        self.b_login = button("Sign in", "key", "Primary")
+        self.b_login.clicked.connect(ctx.login)
+        self.b_logout = button("Sign out", "quit", "Danger")
+        self.b_logout.clicked.connect(self._logout)
+        b_id = button("Manage account", "external")
+        b_id.clicked.connect(lambda: ctx.open_url("https://id.yandex.com"))
+        s.addLayout(row(self.b_login, self.b_logout, b_id))
+
+        s = self.section("Storage", "Updated each time the daemon reports its status.")
+        f = _form()
+        self.st = {k: label("—") for k in ("total", "used", "available", "trash", "max_file")}
+        f.addRow("Total", self.st["total"])
+        f.addRow("Used", self.st["used"])
+        f.addRow("Free", self.st["available"])
+        f.addRow("In trash", self.st["trash"])
+        f.addRow("Largest file allowed", self.st["max_file"])
+        s.addLayout(f)
+        b_web = button("Open Yandex Disk on the web", "external")
+        b_web.clicked.connect(lambda: ctx.open_url("https://disk.yandex.com/client/disk"))
+        b_trash = button("Open trash on the web", "trash")
+        b_trash.clicked.connect(lambda: ctx.open_url("https://disk.yandex.com/client/trash"))
+        b_plans = button("Get more space", "plus")
+        b_plans.clicked.connect(lambda: ctx.open_url("https://360.yandex.com/premium-plans"))
+        s.addLayout(row(b_web, b_trash, b_plans))
+        ctx.daemon.statusChanged.connect(self._status)
+        ctx.accountChanged.connect(self.on_show)
+        self.on_show()
+
+    def _status(self, st):
+        for k, w in self.st.items():
+            w.setText(format_size(getattr(st, k)))
+
+    def on_show(self):
+        cfg = self.ctx.load_ydconfig()
+        auth = Path(cfg.auth).expanduser()
+        if self.ctx.signed_in():
+            self.state.setText("Signed in")
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(auth.stat().st_mtime))
+            self.detail.setText(f"Token saved in {auth} on {when}.")
+        else:
+            self.state.setText("Not signed in")
+            self.detail.setText(f"No token at {auth}. Sign in to let the daemon reach your files.")
+        self.b_logout.setEnabled(self.ctx.signed_in())
+        self._status(self.ctx.daemon.status)
+
+    def _logout(self):
+        if QMessageBox.question(self, "Sign out",
+                                "Stop sync and delete the saved token? Files already on this computer stay "
+                                "where they are.") == QMessageBox.Yes:
+            self.ctx.logout()
+
+
+# ------------------------------------------------------------------- Folders
+class FoldersPage(ConfigPage):
+    key = "folders"
+    title = "Folders and sync mode"
+    lead = "Where files are kept on this computer and which direction changes travel."
+    icon_name = "folder"
+
+    def build(self):
+        s = self.section("Yandex Disk folder", "Stop sync before moving the folder. The daemon does not "
+                                               "move existing files for you.")
+        self.dir = QLineEdit()
+        b = button("Choose")
+        b.clicked.connect(lambda: self._pick(self.dir, True))
+        bo = button("Open", "folder")
+        bo.clicked.connect(lambda: self.ctx.open_item(self.dir.text()))
+        s.addLayout(row(self.dir, b, bo, stretch_last=True))
+        self.free = label("", "Faint")
+        s.addWidget(self.free)
+
+        s = self.section("Sync mode")
+        self.mode = QButtonGroup(self)
+        modes = [
+            ("Two-way", "Changes on this computer upload; changes on the web download."),
+            ("Download only", "Nothing on this computer is uploaded. Local edits stay local."),
+            ("Download only, replace local edits",
+             "Like download only, but local edits are overwritten by the copy on Yandex Disk."),
+        ]
+        for i, (t, h) in enumerate(modes):
+            rb = QRadioButton(t)
+            self.mode.addButton(rb, i)
+            s.addWidget(rb)
+            hl = label(h, "Faint", wrap=True)
+            hl.setContentsMargins(26, 0, 0, 4)
+            s.addWidget(hl)
+
+        s = self.section("Files used by the daemon")
+        f = _form()
+        self.cfg_path = QLineEdit(self.ctx.settings["config_path"])
+        bc = button("Choose")
+        bc.clicked.connect(lambda: self._pick(self.cfg_path, False))
+        self.auth = QLineEdit()
+        ba = button("Choose")
+        ba.clicked.connect(lambda: self._pick(self.auth, False))
+        f.addRow("Config file", row(self.cfg_path, bc, stretch_last=True))
+        f.addRow("Token file", row(self.auth, ba, stretch_last=True))
+        s.addLayout(f)
+        self.apply_bar()
+        self.load()
+
+    def _pick(self, edit: QLineEdit, folder: bool):
+        start = edit.text() or str(Path.home())
+        if folder:
+            p = QFileDialog.getExistingDirectory(self, "Choose folder", start)
+        else:
+            p, _ = QFileDialog.getSaveFileName(self, "Choose file", start,
+                                               options=QFileDialog.DontConfirmOverwrite)
+        if p:
+            edit.setText(p)
+
+    def load(self):
+        cfg = self.ctx.load_ydconfig()
+        self.dir.setText(cfg.dir)
+        self.auth.setText(cfg.auth)
+        self.cfg_path.setText(self.ctx.settings["config_path"])
+        self.mode.button(2 if cfg.read_only and cfg.overwrite else 1 if cfg.read_only else 0).setChecked(True)
+        try:
+            import shutil
+            target = Path(cfg.dir).expanduser()
+            target = target if target.exists() else Path.home()
+            self.free.setText(f"{format_size(shutil.disk_usage(target).free)} free on this drive")
+        except OSError:
+            self.free.setText("")
+
+    def store(self, cfg):
+        cfg.dir = os.path.expanduser(self.dir.text().strip() or str(ydconfig.DEFAULT_SYNC_DIR))
+        cfg.auth = os.path.expanduser(self.auth.text().strip() or str(ydconfig.DEFAULT_AUTH))
+        m = self.mode.checkedId()
+        cfg.read_only = m in (1, 2)
+        cfg.overwrite = m == 2
+        Path(cfg.dir).mkdir(parents=True, exist_ok=True)
+
+    def _apply(self):
+        new_cfg = os.path.expanduser(self.cfg_path.text().strip() or str(ydconfig.DEFAULT_CONFIG))
+        self.ctx.settings.set("config_path", new_cfg)
+        super()._apply()
+
+
+# ---------------------------------------------------------------- Exclusions
+class ExclusionsPage(ConfigPage):
+    key = "exclusions"
+    title = "Excluded folders"
+    lead = "Folders listed here are never synced in either direction. Paths are relative to your Yandex Disk folder."
+    icon_name = "exclude"
+
+    def build(self):
+        self.list = QListWidget()
+        self.list.setMinimumHeight(260)
+        self.list.setSelectionMode(QListWidget.ExtendedSelection)
+        self.body.addWidget(self.list)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("Folder path, for example Photos/Raw")
+        self.name.returnPressed.connect(self._add_typed)
+        b_add = button("Add", "plus")
+        b_add.clicked.connect(self._add_typed)
+        b_pick = button("Pick a folder", "folder")
+        b_pick.clicked.connect(self._pick)
+        b_rm = button("Remove selected", "minus")
+        b_rm.clicked.connect(self._remove)
+        self.body.addLayout(row(self.name, b_add, b_pick, b_rm, stretch_last=True))
+        self.body.addWidget(label("The daemon can exclude folders only, not single files or patterns. "
+                                  "Excluding a folder does not delete it from the web.", "Faint", wrap=True))
+        self.apply_bar()
+        self.load()
+
+    def _items(self) -> list[str]:
+        return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def _add(self, rel: str):
+        rel = rel.strip().strip("/")
+        if rel and rel not in self._items():
+            it = QListWidgetItem(icons.icon("exclude", "#8D95A3"), rel)
+            if not (Path(self.ctx.sync_dir()) / rel).exists():
+                it.setToolTip("This folder does not exist yet.")
+            self.list.addItem(it)
+
+    def _add_typed(self):
+        self._add(self.name.text())
+        self.name.clear()
+
+    def _pick(self):
+        base = self.ctx.sync_dir()
+        p = QFileDialog.getExistingDirectory(self, "Exclude a folder", base)
+        if not p:
+            return
+        try:
+            rel = os.path.relpath(p, base)
+        except ValueError:
+            rel = ".."
+        if rel.startswith(".."):
+            QMessageBox.warning(self, "Outside Yandex Disk",
+                                f"Pick a folder inside {base}. Only folders being synced can be excluded.")
+            return
+        self._add(rel)
+
+    def _remove(self):
+        for it in self.list.selectedItems():
+            self.list.takeItem(self.list.row(it))
+
+    def load(self):
+        self.list.clear()
+        for d in self.ctx.load_ydconfig().exclude_dirs:
+            self._add(d)
+
+    def store(self, cfg):
+        cfg.exclude_dirs = self._items()
+
+
+# ------------------------------------------------------------------- Network
+class NetworkPage(ConfigPage):
+    key = "network"
+    title = "Network"
+    lead = "How the daemon reaches Yandex servers."
+    icon_name = "network"
+
+    def build(self):
+        s = self.section("Proxy")
+        self.group = QButtonGroup(self)
+        for i, t in enumerate(["Use system settings", "No proxy", "Manual proxy"]):
+            rb = QRadioButton(t)
+            self.group.addButton(rb, i)
+            s.addWidget(rb)
+        self.group.idToggled.connect(self._toggle)
+        self.manual = QWidget()
+        f = _form()
+        f.setContentsMargins(26, 4, 0, 0)
+        self.manual.setLayout(f)
+        self.proto = QComboBox()
+        self.proto.addItems(list(ydconfig.PROXY_PROTOCOLS))
+        self.host = QLineEdit()
+        self.host.setPlaceholderText("proxy.example.com")
+        self.port = QSpinBox()
+        self.port.setRange(0, 65535)
+        self.login = QLineEdit()
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.Password)
+        f.addRow("Type", self.proto)
+        f.addRow("Address", self.host)
+        f.addRow("Port", self.port)
+        f.addRow("User name", self.login)
+        f.addRow("Password", self.password)
+        s.addWidget(self.manual)
+        s.addWidget(label("The proxy password is stored in config.cfg as plain text, like the daemon expects.",
+                          "Faint", wrap=True))
+
+        s = self.section("Connection test")
+        self.test_result = label("", "Muted", wrap=True)
+        b = button("Test connection", "network")
+        b.clicked.connect(self._test)
+        s.addLayout(row(b, 10, self.test_result))
+        self.apply_bar()
+        self.load()
+
+    def _toggle(self, *_):
+        self.manual.setEnabled(self.group.checkedId() == 2)
+
+    def load(self):
+        p = self.ctx.load_ydconfig().proxy
+        self.group.button({"auto": 0, "no": 1}.get(p.mode, 2)).setChecked(True)
+        self.proto.setCurrentText(p.protocol or "https")
+        self.host.setText(p.host)
+        self.port.setValue(p.port)
+        self.login.setText(p.login)
+        self.password.setText(p.password)
+        self._toggle()
+
+    def store(self, cfg):
+        m = self.group.checkedId()
+        cfg.proxy = ydconfig.Proxy(mode={0: "auto", 1: "no"}.get(m, "manual"),
+                                   protocol=self.proto.currentText(), host=self.host.text().strip(),
+                                   port=self.port.value(), login=self.login.text(),
+                                   password=self.password.text())
+
+    def _test(self):
+        import socket
+        self.test_result.setText("Testing…")
+        self.repaint()
+        try:
+            t0 = time.time()
+            with socket.create_connection(("cloud-api.yandex.net", 443), timeout=5):
+                pass
+            self.test_result.setText(f"Reached cloud-api.yandex.net in {int((time.time() - t0) * 1000)} ms "
+                                     "(direct connection, without the proxy).")
+        except OSError as e:
+            self.test_result.setText(f"Could not reach cloud-api.yandex.net: {e}")
+
+
+# ------------------------------------------------------------- Notifications
+class NotificationsPage(Page):
+    key = "notifications"
+    title = "Notifications"
+    lead = "Desktop notifications shown by the tray icon."
+    icon_name = "bell"
+
+    def build(self):
+        ctx = self.ctx
+        s = self.section("Tell me when")
+        s.addWidget(_check(ctx, "notify_sync_done", "Sync finishes"))
+        s.addWidget(_check(ctx, "notify_new_files", "New files arrive (one summary per sync)"))
+        s.addWidget(_check(ctx, "notify_errors", "The daemon reports an error or loses connection"))
+        s.addWidget(_check(ctx, "notify_start_stop", "Sync starts or stops"))
+        s.addWidget(_check(ctx, "notify_publish", "A public link is copied"))
+        s = self.section("Quiet")
+        s.addWidget(_check(ctx, "do_not_disturb", "Do not disturb: hold every notification"))
+        b = button("Send a test notification", "bell")
+        b.clicked.connect(lambda: ctx.notify("Yandex Disk", "Notifications are working.", force=True))
+        s.addLayout(row(b))
+
+
+# ---------------------------------------------------------------- Appearance
+class AppearancePage(Page):
+    key = "appearance"
+    title = "Appearance"
+    lead = "Colors of this window and the look of the tray icon."
+    icon_name = "appearance"
+
+    def build(self):
+        ctx = self.ctx
+        s = self.section("Window theme")
+        self.theme = QButtonGroup(self)
+        for i, (k, t) in enumerate([("system", "Follow the system"), ("light", "Light"), ("dark", "Dark")]):
+            rb = QRadioButton(t)
+            rb.setProperty("k", k)
+            rb.setChecked(ctx.settings["theme"] == k)
+            self.theme.addButton(rb, i)
+            s.addWidget(rb)
+        self.theme.buttonClicked.connect(lambda b: ctx.set_theme(b.property("k")))
+
+        s = self.section("Tray icon", "Pick the style that reads best on your panel.")
+        self.tray = QButtonGroup(self)
+        for k, t in [("color", "Colored status"), ("mono-light", "Light, for dark panels"),
+                     ("mono-dark", "Dark, for light panels")]:
+            rb = QRadioButton(t)
+            rb.setProperty("k", k)
+            rb.setIcon(icons.tray_icon("idle", k))
+            rb.setIconSize(QSize(24, 24))
+            rb.setChecked(ctx.settings["tray_style"] == k)
+            self.tray.addButton(rb)
+            s.addWidget(rb)
+        self.tray.buttonClicked.connect(lambda b: ctx.set_tray_style(b.property("k")))
+        s.addWidget(_check(ctx, "show_percent_in_tooltip", "Show sync progress in the tray tooltip"))

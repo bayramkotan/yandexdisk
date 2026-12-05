@@ -1,0 +1,85 @@
+name: Release
+
+run-name: "${{ inputs.version || github.ref_name }}: build, test and publish"
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to build, for example v0.0.1"
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Qt runtime libraries
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+      - name: Install
+        run: python -m pip install --upgrade pip && pip install ".[test]"
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pytest -q
+          python -c "import yandexdisk.app, yandexdisk.ui.window, yandexdisk.ui.tray, yandexdisk.ui.login"
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check tag matches package version
+        run: |
+          TAG="${{ inputs.version || github.ref_name }}"
+          PKG=$(python -c "import re;print(re.search(r'__version__ = \"(.+?)\"', open('src/yandexdisk/__init__.py').read()).group(1))")
+          echo "tag=$TAG package=$PKG"
+          test "${TAG#v}" = "$PKG"
+      - name: Build sdist and wheel
+        run: python -m pip install build && python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+      - name: GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version || github.ref_name }}
+          name: ${{ inputs.version || github.ref_name }}
+          generate_release_notes: true
+          files: dist/*

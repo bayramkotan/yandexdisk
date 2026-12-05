@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+*.zip
+
+# private working notes: local + Yandex.Disk only, never on GitHub
+yandexdisk_Handoff.md
+YANDEXDISK_TODO.md
+*_Handoff*.md
+*_TODO*.md

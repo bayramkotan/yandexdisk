@@ -1,0 +1,243 @@
+"""Command line: `yandexdisk` (or `yd`). With no command it starts the tray app."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from . import __version__
+
+VERSION_FLAGS = {"-v", "-V", "--version", "--Version", "-version", "--VERSION", "version"}
+
+PAGES = ["overview", "activity", "published", "general", "account", "folders", "exclusions", "network",
+         "notifications", "appearance", "diagnostics", "console", "about"]
+
+
+def _settings():
+    from .settings import Settings
+    return Settings()
+
+
+def _binary() -> str | None:
+    from .daemon import find_binary
+    return find_binary(_settings()["binary"])
+
+
+def _cfg_args() -> list[str]:
+    p = Path(os.path.expanduser(_settings()["config_path"]))
+    return ["-c", str(p)] if p.is_file() else []
+
+
+def _daemon(args: list[str], capture: bool = False) -> tuple[int, str]:
+    binary = _binary()
+    if not binary:
+        from .diagnostics import install_hint
+        print("yandex-disk is not installed. Install it with:\n  " + install_hint(), file=sys.stderr)
+        return 127, ""
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    if capture:
+        p = subprocess.run([binary, *args], capture_output=True, text=True, env=env)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    return subprocess.call([binary, *args], env=env), ""
+
+
+def _send(msg: str) -> bool:
+    from PySide6.QtCore import QCoreApplication
+    from .app import send_to_running
+    _app = QCoreApplication.instance() or QCoreApplication([])
+    return send_to_running(msg)
+
+
+def cmd_status(a) -> int:
+    from .status import format_size, parse_status
+    code, out = _daemon(["status", *_cfg_args()], capture=True)
+    if code == 127:
+        return code
+    st = parse_status(out, code)
+    if a.json:
+        print(json.dumps({k: v for k, v in st.__dict__.items() if k != "raw"}, indent=2))
+        return 0
+    if a.raw:
+        print(out)
+        return 0
+    print(f"State      {st.title}" + (f" ({st.raw_state})" if st.raw_state else ""))
+    if st.path:
+        print(f"Folder     {st.path}")
+    if st.total:
+        print(f"Used       {format_size(st.used)} of {format_size(st.total)}, {format_size(st.available)} free")
+    if st.trash is not None:
+        print(f"Trash      {format_size(st.trash)}")
+    if st.progress_total:
+        print(f"Progress   {format_size(st.progress_done)} of {format_size(st.progress_total)} "
+              f"({st.progress_pct or 0:.0f}%)")
+    for e in st.errors:
+        print(f"Error      {e}")
+    if st.last_items:
+        print("Recently synced")
+        for kind, path in st.last_items:
+            print(f"  {'dir ' if kind == 'dir' else 'file'}  {path}")
+    return 0 if st.state != "stopped" else 3
+
+
+def cmd_simple(name: str):
+    def run(a) -> int:
+        args = [name] + (_cfg_args() if name == "start" else [])
+        code, _ = _daemon(args)
+        return code
+    return run
+
+
+def cmd_restart(a) -> int:
+    _daemon(["stop"])
+    return _daemon(["start", *_cfg_args()])[0]
+
+
+def cmd_publish(a) -> int:
+    code, out = _daemon(["publish", *(["--overwrite"] if a.overwrite else []), a.path], capture=True)
+    print(out)
+    if code == 0:
+        from .daemon import URL_RE
+        from .settings import Published
+        m = URL_RE.search(out)
+        if m:
+            Published().add(os.path.abspath(a.path), m.group(0))
+    return code
+
+
+def cmd_unpublish(a) -> int:
+    code, out = _daemon(["unpublish", a.path], capture=True)
+    print(out)
+    if code == 0:
+        from .settings import Published
+        Published().remove(os.path.abspath(a.path))
+    return code
+
+
+def cmd_login(a) -> int:
+    from . import ydconfig
+    cfg = ydconfig.load(os.path.expanduser(_settings()["config_path"]))
+    if not cfg.exists:
+        Path(cfg.dir).expanduser().mkdir(parents=True, exist_ok=True)
+        ydconfig.save(cfg)
+        print(f"Created {cfg.path}")
+    Path(cfg.auth).expanduser().parent.mkdir(parents=True, exist_ok=True)
+    return _daemon(["token", str(Path(cfg.auth).expanduser())])[0]
+
+
+def cmd_doctor(a) -> int:
+    from .diagnostics import FAIL, report, run_checks
+    checks = run_checks(_settings())
+    print(report(checks))
+    return 1 if any(c.level == FAIL for c in checks) else 0
+
+
+def cmd_open(a) -> int:
+    from . import ydconfig
+    folder = os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
+    return subprocess.call(["xdg-open", folder])
+
+
+def cmd_web(a) -> int:
+    return subprocess.call(["xdg-open", "https://disk.yandex.com/client/disk"])
+
+
+def cmd_settings(a) -> int:
+    page = a.page or "general"
+    if _send(f"show:{page}"):
+        return 0
+    from .app import run_gui
+    return run_gui(page=page)
+
+
+def cmd_quit(a) -> int:
+    if _send("quit:stop" if a.stop else "quit:"):
+        return 0
+    print("The tray app is not running.")
+    return 1
+
+
+def cmd_autostart(a) -> int:
+    from . import autostart
+    if a.state == "status":
+        print("on" if autostart.is_enabled() else "off")
+    else:
+        autostart.set_enabled(a.state == "on")
+        print(f"Autostart {a.state}: {autostart.AUTOSTART}")
+    return 0
+
+
+def cmd_install_desktop(a) -> int:
+    from . import autostart
+    print(f"Added {autostart.install_menu_entry()}")
+    return 0
+
+
+def cmd_update(a) -> int:
+    base = [sys.executable, "-m", "pip", "install", "--upgrade", "yandexdisk"]
+    p = subprocess.run(base, capture_output=True, text=True)
+    if p.returncode != 0 and "externally-managed-environment" in (p.stdout + p.stderr):
+        p = subprocess.run(base + ["--break-system-packages"], capture_output=True, text=True)
+    print((p.stdout + p.stderr).strip())
+    return p.returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="yandexdisk",
+        description="Tray control center for the Yandex Disk console client. Run with no command to start "
+                    "the tray app.")
+    ap.add_argument("--hidden", action="store_true", help="start in the tray without opening the window")
+    ap.add_argument("--page", choices=PAGES, help="open the control center on this page")
+    sub = ap.add_subparsers(dest="command", metavar="command")
+
+    p = sub.add_parser("status", help="show the daemon status")
+    p.add_argument("--json", action="store_true", help="print parsed status as JSON")
+    p.add_argument("--raw", action="store_true", help="print the daemon output as is")
+    p.set_defaults(func=cmd_status)
+    for name, text in [("start", "start the sync daemon"), ("stop", "stop the sync daemon"),
+                       ("sync", "ask the daemon to sync now")]:
+        sub.add_parser(name, help=text).set_defaults(func=cmd_simple(name))
+    sub.add_parser("restart", help="stop and start the daemon").set_defaults(func=cmd_restart)
+    p = sub.add_parser("publish", help="share a file or folder and print its public link")
+    p.add_argument("path")
+    p.add_argument("--overwrite", action="store_true", help="replace a file with the same name on Disk")
+    p.set_defaults(func=cmd_publish)
+    p = sub.add_parser("unpublish", help="remove the public link of a file or folder")
+    p.add_argument("path")
+    p.set_defaults(func=cmd_unpublish)
+    sub.add_parser("login", help="sign in to Yandex in this terminal").set_defaults(func=cmd_login)
+    sub.add_parser("doctor", help="run diagnostics and print a report").set_defaults(func=cmd_doctor)
+    sub.add_parser("open", help="open the Yandex Disk folder").set_defaults(func=cmd_open)
+    sub.add_parser("web", help="open Yandex Disk in the browser").set_defaults(func=cmd_web)
+    p = sub.add_parser("settings", help="open the control center on a page")
+    p.add_argument("page", nargs="?", choices=PAGES)
+    p.set_defaults(func=cmd_settings)
+    p = sub.add_parser("quit", help="quit the running tray app")
+    p.add_argument("--stop", action="store_true", help="also stop the sync daemon")
+    p.set_defaults(func=cmd_quit)
+    p = sub.add_parser("autostart", help="open the tray app at login")
+    p.add_argument("state", choices=["on", "off", "status"])
+    p.set_defaults(func=cmd_autostart)
+    sub.add_parser("install-desktop", help="add Yandex Disk to the application menu").set_defaults(
+        func=cmd_install_desktop)
+    sub.add_parser("update", help="upgrade yandexdisk from PyPI").set_defaults(func=cmd_update)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in VERSION_FLAGS:
+        print(f"yandexdisk {__version__}")
+        return 0
+    a = build_parser().parse_args(argv)
+    if getattr(a, "func", None):
+        return int(a.func(a) or 0)
+    from .app import run_gui
+    return run_gui(hidden=a.hidden, page=a.page)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

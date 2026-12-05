@@ -1,0 +1,130 @@
+"""App settings and local history, all stored as JSON."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from . import ydconfig
+
+APP_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "yandexdisk"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "yandexdisk"
+SETTINGS_FILE = APP_DIR / "settings.json"
+HISTORY_FILE = STATE_DIR / "activity.json"
+PUBLISHED_FILE = STATE_DIR / "published.json"
+LOG_FILE = STATE_DIR / "yandexdisk.log"
+
+DEFAULTS: dict[str, Any] = {
+    "binary": "",                       # empty = find yandex-disk on PATH
+    "config_path": str(ydconfig.DEFAULT_CONFIG),
+    "start_daemon_on_launch": True,
+    "stop_daemon_on_quit": False,
+    "poll_interval": 5,                 # seconds when idle
+    "poll_interval_busy": 1.5,          # seconds while syncing
+    "autostart": False,
+    "theme": "system",                  # system | light | dark
+    "tray_style": "color",              # color | mono-light | mono-dark
+    "show_percent_in_tooltip": True,
+    "notify_sync_done": True,
+    "notify_errors": True,
+    "notify_start_stop": True,
+    "notify_publish": True,
+    "notify_new_files": False,
+    "do_not_disturb": False,
+    "recent_in_menu": 10,
+    "history_limit": 500,
+    "confirm_quit": False,
+    "left_click": "window",             # window | menu | sync
+    "middle_click": "sync",             # sync | folder | none
+    "window_geometry": "",
+    "last_page": "overview",
+    "show_hidden_in_activity": False,
+}
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+class Settings:
+    def __init__(self, path: Path = SETTINGS_FILE):
+        self.path = path
+        data = _read_json(path, {})
+        self.data: dict[str, Any] = dict(DEFAULTS)
+        if isinstance(data, dict):
+            self.data.update({k: v for k, v in data.items() if k in DEFAULTS})
+
+    def __getitem__(self, key: str) -> Any:
+        return self.data.get(key, DEFAULTS.get(key))
+
+    def get(self, key: str, default=None) -> Any:
+        return self.data.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        if self.data.get(key) != value:
+            self.data[key] = value
+            self.save()
+
+    def save(self) -> None:
+        _write_json(self.path, self.data)
+
+
+class History:
+    """Synced items seen in `yandex-disk status`, newest first."""
+
+    def __init__(self, path: Path = HISTORY_FILE, limit: int = 500):
+        self.path = path
+        self.limit = limit
+        data = _read_json(path, [])
+        self.items: list[dict] = data if isinstance(data, list) else []
+
+    def record(self, last_items: list[tuple[str, str]]) -> list[dict]:
+        """Add items not seen at the top of the history. Returns the new ones."""
+        if not last_items:
+            return []
+        recent_paths = [i["path"] for i in self.items[: max(len(last_items) * 2, 20)]]
+        now = time.time()
+        new = []
+        for kind, path in reversed(last_items):
+            if path in recent_paths:
+                continue
+            entry = {"path": path, "kind": kind, "time": now}
+            new.append(entry)
+            recent_paths.insert(0, path)
+        if new:
+            self.items[:0] = list(reversed(new))
+            del self.items[self.limit:]
+            _write_json(self.path, self.items)
+        return new
+
+    def clear(self) -> None:
+        self.items = []
+        _write_json(self.path, self.items)
+
+
+class Published:
+    def __init__(self, path: Path = PUBLISHED_FILE):
+        self.path = path
+        data = _read_json(path, [])
+        self.items: list[dict] = data if isinstance(data, list) else []
+
+    def add(self, local_path: str, url: str) -> None:
+        self.items = [i for i in self.items if i.get("path") != local_path]
+        self.items.insert(0, {"path": local_path, "url": url, "time": time.time()})
+        _write_json(self.path, self.items)
+
+    def remove(self, local_path: str) -> None:
+        self.items = [i for i in self.items if i.get("path") != local_path]
+        _write_json(self.path, self.items)
