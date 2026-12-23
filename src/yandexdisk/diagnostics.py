@@ -236,7 +236,9 @@ def run_checks(settings) -> list[Check]:
         by_service = bool(svc and svc.installed and svc.enabled)
         by_app = autostart.is_enabled() and bool(settings["start_daemon_on_launch"])
         by_other = any(active for _, active in service.frontend_autostarts())
-        if by_service:
+        if settings["daemon_off"]:
+            checks.append(Check("boot", "Yandex's daemon is kept off", OK, "You turned it off on the Sync engine page."))
+        elif by_service:
             how = "The background service starts it" + (", even before you log in." if svc.linger else " at login.")
             checks.append(Check("boot", "Sync starts on its own after a reboot", OK, how))
         elif by_app:

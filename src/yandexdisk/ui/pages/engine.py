@@ -7,12 +7,13 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame, QGridLayout, QHeaderView,
-                               QLineEdit, QMessageBox, QProgressBar, QTableWidget, QTableWidgetItem, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                               QHeaderView, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QSpinBox,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from ... import engine_link, icons
+from ... import __version__, diagnostics, engine_link, icons, packages, service
 from ...status import format_size
+from ...updater import newer
 from ..profile import ConnectDialog
 from ..widgets import Page, StatusDot, ago, button, label, row
 
@@ -58,6 +59,67 @@ class _Bridge(QObject):
     setup = Signal(bool, str)
 
 
+class Job(QObject):
+    """One piece of work that may take a while, away from the window."""
+    line = Signal(str)
+    done = Signal(bool, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.running = False
+        self.done.connect(lambda *_: setattr(self, "running", False))
+
+    def start(self, work) -> bool:
+        if self.running:
+            return False
+        self.running = True
+
+        def go():
+            try:
+                self.done.emit(True, work(self.line.emit) or "")
+            except packages.Failed as e:
+                self.done.emit(False, str(e))
+            except Exception as e:                # noqa: BLE001 - it must never stay "running"
+                self.done.emit(False, f"{type(e).__name__}: {e}")
+        threading.Thread(target=go, daemon=True).start()
+        return True
+
+
+class Card(QFrame):
+    """An engine with everything one can do to it as a whole."""
+
+    def __init__(self, name: str):
+        super().__init__()
+        self.setObjectName("Banner")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(8)
+        self.dot, self.text = StatusDot(10), label("", "Muted", wrap=True, select=True)
+        v.addLayout(row(self.dot, label(name, "StatValue")))
+        v.addWidget(self.text)
+        self.start, self.stop = button("Start", "play", "Primary"), button("Stop", "stop")
+        self.off, self.on = button("Keep off", "stop"), button("Turn back on", "play", "Primary")
+        self.off.setToolTip("Stops it and switches off everything that would start it again")
+        v.addLayout(row(self.start, self.stop, self.off, self.on))
+        self.login = QCheckBox("Start at login, as a background service")
+        self.launch = QCheckBox("Start when this app opens")
+        self.keep = QCheckBox("Start again if it stops by itself")
+        for w in (self.login, self.launch, self.keep):
+            v.addWidget(w)
+        v.addStretch(1)
+        self.install = button("Install", "upload", "Primary")
+        self.update_b = button("Update", "upload", "Primary")
+        self.remove = button("Uninstall", "trash", "Danger")
+        self.more = button("Service details", "info")
+        v.addLayout(row(self.install, self.update_b, self.remove, self.more))
+        self.note = label("", "Muted", wrap=True, select=True)
+        v.addWidget(self.note)
+
+    def say(self, text: str) -> None:
+        self.note.setText(text[:300])
+        self.note.setVisible(bool(text))
+
+
 class EnginePage(Page):
     key = "engine"
     title = "Sync engine"
@@ -71,33 +133,57 @@ class EnginePage(Page):
         self._events_at = None
         self.bridge = _Bridge()
         self.bridge.setup.connect(self._setup_done)
-        self.installer = engine_link.Installer(self)
-        self.installer.line.connect(lambda t: self.own_text.setText(t[:140]))
-        self.installer.done.connect(self._installed)
+        self._ways: dict[str, str] = {}
+        self._own_login = False
+        self._binary = ""
 
         # ---- the two engines
+        self.yd, self.me = Card("Yandex's daemon"), Card("yandexdisk-engine")
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(14)
-        self.ydot, self.y_text = StatusDot(10), label("", "Muted", wrap=True)
-        self.odot, self.own_text = StatusDot(10), label("", "Muted", wrap=True)
-        self.b_install = button("Install", "upload", "Primary")
-        self.b_install.clicked.connect(self._install)
-        for i, (dot, name, text, extra) in enumerate([
-                (self.ydot, "Yandex's daemon", self.y_text, None),
-                (self.odot, "yandexdisk-engine", self.own_text, self.b_install)]):
-            f = QFrame()
-            f.setObjectName("Banner")
-            v = QVBoxLayout(f)
-            v.setContentsMargins(16, 12, 16, 12)
-            v.addLayout(row(dot, label(name, "StatValue")))
-            v.addWidget(text)
-            if extra:
-                v.addLayout(row(extra))
-            v.addStretch(1)
-            grid.addWidget(f, 0, i)
+        for i, card in enumerate((self.yd, self.me)):
+            grid.addWidget(card, 0, i)
             grid.setColumnStretch(i, 1)
+            card.job = Job(self)
+            card.job.line.connect(card.say)
+            card.job.done.connect(lambda ok, msg, c=card: self._job_done(c, ok, msg))
+            card.say("")
         self.body.addLayout(grid)
+
+        y = self.yd
+        y.start.clicked.connect(lambda: ctx.daemon.start())
+        y.stop.clicked.connect(lambda: ctx.daemon.stop())
+        y.off.clicked.connect(lambda: self._daemon_call(ctx.keep_daemon_off))
+        y.on.clicked.connect(lambda: self._daemon_call(ctx.turn_daemon_on))
+        y.login.clicked.connect(lambda on: self._daemon_call(lambda: ctx.set_service(on)))
+        y.launch.clicked.connect(lambda on: ctx.settings.set("start_daemon_on_launch", bool(on)))
+        y.keep.clicked.connect(lambda on: ctx.settings.set("keep_sync_running", bool(on)))
+        y.install.clicked.connect(self._daemon_install)
+        y.remove.clicked.connect(self._daemon_remove)
+        y.more.clicked.connect(lambda: ctx.show_page("service"))
+        y.update_b.hide()
+
+        m = self.me
+        m.start.clicked.connect(self._start)
+        m.stop.clicked.connect(lambda: self._send("stop"))
+        m.off.clicked.connect(self._engine_off)
+        m.on.clicked.connect(self._engine_on)
+        m.login.clicked.connect(self._engine_login)
+        m.launch.clicked.connect(lambda on: ctx.settings.set("engine_autostart", bool(on)))
+        m.install.clicked.connect(self._engine_install)
+        m.update_b.clicked.connect(lambda: self._run_install(next(iter(self._ways), "pip")))
+        m.remove.clicked.connect(self._engine_remove)
+        m.keep.hide()                             # the service does that
+        m.more.hide()
+        self.b_start, self.b_stop = m.start, m.stop
+
+        self.cb_linger = QCheckBox("Start the background services at boot, before I log in, and keep them after I "
+                                   "log out")
+        self.cb_linger.clicked.connect(self._linger)
+        self.body.addWidget(self.cb_linger)
+        self.linger_note = label("", "Muted", wrap=True, select=True)
+        self.linger_note.hide()
+        self.body.addWidget(self.linger_note)
 
         # ---- everything below needs the engine
         self.own = QWidget()
@@ -107,16 +193,11 @@ class EnginePage(Page):
         o.setSpacing(8)
 
         self.dot, self.state = StatusDot(11), label("", "StatValue")
-        self.b_start = button("Start", "play", "Primary")
-        self.b_start.clicked.connect(self._start)
         self.b_now = button("Sync now", "sync")
         self.b_now.clicked.connect(lambda: self._send("sync"))
         self.b_pause = button("Pause", "pause")
         self.b_pause.clicked.connect(lambda: self._send("resume" if self._st.get("state") == "paused" else "pause"))
-        self.b_stop = button("Stop", "stop")
-        self.b_stop.clicked.connect(lambda: self._send("stop"))
-        o.addLayout(row(self.dot, self.state, None, self.b_start, self.b_now, self.b_pause, self.b_stop,
-                        stretch_last=True))
+        o.addLayout(row(self.dot, self.state, None, self.b_now, self.b_pause, stretch_last=True))
         self.message = label("", "Muted", wrap=True, select=True)
         o.addWidget(self.message)
         self.bar = QProgressBar()
@@ -146,7 +227,9 @@ class EnginePage(Page):
         b_reg.clicked.connect(lambda: ctx.open_url("https://oauth.yandex.com/client/new"))
         self.b_login = button("Sign in", "key", "Primary")
         self.b_login.clicked.connect(self._login)
-        lay = row(self.e_id, self.e_secret, self.b_login, b_reg, stretch_last=True)
+        self.b_logout = button("Sign out")
+        self.b_logout.clicked.connect(self._logout)
+        lay = row(self.e_id, self.e_secret, self.b_login, self.b_logout, b_reg, stretch_last=True)
         lay.setStretch(0, 1)
         lay.setStretch(1, 1)
         o.addLayout(lay)
@@ -168,10 +251,50 @@ class EnginePage(Page):
         o.addLayout(lay)
         self.setup_text = label("", "Muted", wrap=True, select=True)
         o.addWidget(self.setup_text)
-        self.cb_auto = QCheckBox("Start the engine together with this app")
-        self.cb_auto.setChecked(bool(ctx.settings["engine_autostart"]))
-        self.cb_auto.toggled.connect(lambda v: ctx.settings.set("engine_autostart", bool(v)))
-        o.addWidget(self.cb_auto)
+
+        self.sect(o, "3. Fine-tune", "Changes apply at once, also to a running engine.")
+        form = QGridLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        self.fields = {}
+        for n, (key, text, kind, low, high, unit) in enumerate([
+                ("remote_seconds", "Look for changes on Yandex Disk every", QDoubleSpinBox, 5, 86400, " s"),
+                ("local_seconds", "Look for changes on this computer every", QDoubleSpinBox, 0.5, 3600, " s"),
+                ("settle_seconds", "Leave a file alone until it was quiet for", QDoubleSpinBox, 0, 600, " s"),
+                ("transfers", "Files moving at the same time", QSpinBox, 1, 16, ""),
+                ("max_deletes", "Ask me when more files than this would be deleted", QSpinBox, 0, 100000, ""),
+                ("max_delete_share", "and they are more than this share of all files", QDoubleSpinBox, 0, 100, " %"),
+                ("trash_days", "Keep replaced and deleted files here for", QSpinBox, 1, 3650, " days")]):
+            box = kind()
+            box.setRange(low, high)
+            if kind is QDoubleSpinBox:
+                box.setDecimals(0 if unit == " %" else 1)
+            box.setSuffix(unit)
+            box.setMinimumWidth(110)
+            box.setButtonSymbols(kind.NoButtons)
+            box.editingFinished.connect(self._save_fields)
+            self.fields[key] = box
+            form.addWidget(label(text), n, 0)
+            form.addWidget(box, n, 1)
+        self.ignore = QPlainTextEdit()
+        self.ignore.setObjectName("Mono")
+        self.ignore.setMinimumWidth(190)
+        self.ignore.setToolTip("One name pattern per line, for example *.tmp")
+        form.addWidget(label("Names that are not synced, one per line"), 0, 3)
+        form.addWidget(self.ignore, 1, 3, 6, 1)
+        form.setColumnMinimumWidth(2, 24)
+        form.setColumnStretch(3, 1)
+        o.addLayout(form)
+        b_save = button("Save the names", "check")
+        b_save.clicked.connect(self._save_fields)
+        b_trash = button("Open the local trash", "folder")
+        b_trash.clicked.connect(self._open_trash)
+        self.b_reset = button("Compare afresh", "restart", tip="Forgets what both sides had in common. The next sync "
+                              "compares everything again and deletes nothing.")
+        self.b_reset.clicked.connect(self._reset)
+        o.addLayout(row(b_save, b_trash, self.b_reset))
+        self.tune_text = label("", "Muted", wrap=True)
+        o.addWidget(self.tune_text)
 
         self.sect(o, "What it did", "")
         self.table = QTableWidget(0, 4)
@@ -191,14 +314,17 @@ class EnginePage(Page):
         self.table.itemDoubleClicked.connect(self._reveal)
         o.addWidget(self.table)
         o.addWidget(label("Deleted files go to the trash on Yandex Disk, and to .yandexdisk-engine/trash inside "
-                          "the folder on this computer, where they stay for 30 days. The engine keeps running "
-                          "when you quit this app; Stop ends it.", "Faint", wrap=True))
+                          "the folder on this computer. The engine keeps running when you quit this app; "
+                          "Stop ends it.", "Faint", wrap=True))
 
         self._st: dict = {}
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         ctx.daemon.statusChanged.connect(lambda _s: self._engines())
-        self._version = engine_link.version()
+        ctx.serviceChanged.connect(lambda _s: self._engines())
+        ctx.settingChanged.connect(lambda k, _v: k in ("daemon_off", "engine_off", "start_daemon_on_launch",
+                                                       "keep_sync_running", "engine_autostart") and self.refresh())
+        self._look()
         self._fill_forms()
         self.refresh()
 
@@ -211,8 +337,9 @@ class EnginePage(Page):
 
     # ------------------------------------------------------------------ view
     def on_show(self):
-        self._version = engine_link.version()
+        self._look()
         self._fill_forms()
+        self.ctx.refresh_service(wait=True)
         self.refresh()
         self._timer.start(1000)
 
@@ -220,14 +347,43 @@ class EnginePage(Page):
         self._timer.stop()
         super().hideEvent(e)
 
+    def _look(self):
+        """The slower questions: asked when the page opens and after something was changed."""
+        self._ways = engine_link.installed()
+        self._version = next(iter(self._ways.values()), "")
+        self._binary = diagnostics.find_binary(self.ctx.settings["binary"]) or ""
+        self._own_login = bool(self._version) and engine_link.mod("service").enabled()
+
     def _engines(self):
-        st = self.ctx.daemon.status
-        if st.state == "missing":
-            self.ydot.set_color(OFF)
-            self.y_text.setText("Not installed. The app's own engine works without it.")
+        ctx, c = self.ctx, self.yd
+        st, sv, s = ctx.daemon.status, ctx.service_state, ctx.settings
+        have, off, busy = bool(self._binary), bool(s["daemon_off"]), c.job.running
+        why = "" if have else packages.daemon_possible()
+        c.dot.set_color(GOOD if have and st.running else OFF)
+        if not have:
+            c.text.setText(why or "Not installed. The app's own engine works without it.")
+        elif off and not st.running:
+            c.text.setText("Off, and nothing starts it again.")
         else:
-            self.ydot.set_color(GOOD if st.running else OFF)
-            self.y_text.setText(f"{st.title}. Syncs {self.ctx.sync_dir() or 'your Yandex Disk folder'}.")
+            c.text.setText(f"{st.title}. Syncs {ctx.sync_dir() or 'your Yandex Disk folder'}.")
+        c.start.setVisible(have and not st.running and not off)
+        c.stop.setVisible(have and st.running)
+        c.off.setVisible(have and not off)
+        c.on.setVisible(have and off)
+        c.login.setChecked(sv.installed and sv.enabled)
+        c.launch.setChecked(bool(s["start_daemon_on_launch"]))
+        c.keep.setChecked(bool(s["keep_sync_running"]))
+        for w in (c.login, c.launch, c.keep):
+            w.setVisible(have)
+            w.setEnabled(not off and not busy)
+        c.login.setEnabled(sv.available and not off and not busy)
+        c.install.setVisible(not have and not why)
+        c.remove.setVisible(have)
+        c.more.setVisible(have)
+        for b in (c.start, c.stop, c.off, c.on, c.install, c.remove):
+            b.setEnabled(not busy)
+        self.cb_linger.setVisible(sv.available)
+        self.cb_linger.setChecked(sv.linger)
 
     def _fill_forms(self):
         if not self._version:
@@ -241,32 +397,55 @@ class EnginePage(Page):
         if not self.e_local.text():
             self.e_local.setText(cfg.local or str(Path.home() / "YandexDisk-Engine-Test"))
             self.e_remote.setText(cfg.remote)
+        for key, box in self.fields.items():
+            box.blockSignals(True)
+            box.setValue(getattr(cfg, key) * (100 if key == "max_delete_share" else 1))
+            box.blockSignals(False)
+        self.ignore.setPlainText("\n".join(cfg.ignore))
 
     def refresh(self):
         self._engines()
-        busy = self.installer.proc is not None
-        self.own.setVisible(bool(self._version))
-        self.b_install.setVisible(not self._version)
-        self.b_install.setEnabled(not busy)
-        if not self._version:
-            self.odot.set_color(OFF)
-            if not busy and not self.own_text.text():
-                self.own_text.setText("Not installed. It is a small separate package.")
+        c, busy = self.me, self.me.job.running
+        have, off = bool(self._version), bool(self.ctx.settings["engine_off"])
+        self.own.setVisible(have and not busy)
+        c.install.setVisible(not have)
+        c.remove.setVisible(have)
+        c.update_b.setVisible(have and newer(__version__, self._version))
+        c.off.setVisible(have and not off)
+        c.on.setVisible(have and off)
+        for w in (c.login, c.launch):
+            w.setVisible(have)
+            w.setEnabled(not off and not busy)
+        for b in (c.install, c.remove, c.update_b, c.off, c.on):
+            b.setEnabled(not busy)
+        c.launch.setChecked(bool(self.ctx.settings["engine_autostart"]))
+        c.login.setChecked(self._own_login)
+        if not have or busy:                      # while it is being replaced, leave its files alone
+            c.dot.set_color(OFF)
+            c.start.hide()
+            c.stop.hide()
+            c.text.setText("Working on it…" if busy else "Not installed. It is a small separate program.")
             return
         store, auth = engine_link.mod("store"), engine_link.mod("auth")
         self._st = st = store.read_status()
         name, color = LOOK.get(st["state"], (st["state"], OFF))
-        self.odot.set_color(color)
-        self.own_text.setText(f"{name}. Version {self._version}.")
+        how = {"pip": "installed with pip", "package": "installed as a system package"}
+        c.dot.set_color(color)
+        c.text.setText(("Off, and nothing starts it again. " if off and st["state"] == "stopped" else f"{name}. ")
+                       + f"Version {self._version}, " + " and ".join(how[w] for w in self._ways) + ".")
         self.dot.set_color(color)
         self.state.setText(name)
         signed, cfg = auth.signed_in(), store.Config.load()
         ready = signed and bool(cfg.local)
         on = st["state"] != "stopped"
-        self.b_start.setVisible(not on)
+        self.b_start.setVisible(not on and not off)
         self.b_start.setEnabled(ready)
+        c.login.setEnabled(ready and not off and engine_link.mod("service").shutil.which("systemctl") is not None)
         for b in (self.b_now, self.b_pause, self.b_stop):
             b.setVisible(on)
+        self.b_logout.setVisible(signed)
+        self.b_logout.setEnabled(not on)
+        self.b_reset.setEnabled(not on and bool(cfg.local))
         self.b_pause.setText("Resume" if st["state"] == "paused" else "Pause")
         self.b_setup.setEnabled(signed and not on)
         self.login_text.setText("Signed in." if signed else "Not signed in yet.")
@@ -274,7 +453,7 @@ class EnginePage(Page):
         if not ready and not on:
             text = "Sign in and choose the folders to start."
         elif st.get("last_sync"):
-            text = (f"{text.rstrip('.')}. " if text else "") + (f"{st.get('files', 0):,} files, {format_size(st.get('bytes', 0))}, "
+            text = (f"{text.rstrip('.')}. " if text else "") + (f"{st.get('files', 0):,} file{'' if st.get('files') == 1 else 's'}, {format_size(st.get('bytes', 0))}, "
                                                     f"last sync {ago(st['last_sync'])}.")
         active = st.get("active", [])
         if active:
@@ -335,18 +514,151 @@ class EnginePage(Page):
         if rel and local:
             self.ctx.reveal(os.path.join(local, rel))
 
-    def _install(self):
-        self.b_install.setEnabled(False)
-        self.own_text.setText("Installing…")
-        self.installer.start()
-
-    def _installed(self, ok: bool, msg: str):
-        self._version = engine_link.version() if ok else ""
-        if ok and not self._version:
-            msg = "Installed. Restart this app to use it."
-        self.own_text.setText(msg)
-        self.ctx.log("info" if ok else "error", f"yandexdisk-engine: {msg or 'installed'}")
+    def _job_done(self, card, ok: bool, msg: str):
+        card.say(msg)
+        self.ctx.log("info" if ok else "error", msg or "Sync engines changed")
+        self._look()
         self._fill_forms()
+        self.ctx.refresh_service(wait=True)
+        self.ctx.daemon.refresh()
+        self.refresh()
+
+    # Yandex's daemon
+    def _daemon_call(self, what):
+        self.yd.say(what() or "")
+        self.ctx.refresh_service(wait=True)
+        self.refresh()
+
+    def _daemon_install(self):
+        if QMessageBox.question(self, "Install Yandex's daemon", "Install the yandex-disk program from Yandex on this "
+                                "computer? The system asks for your password.") == QMessageBox.Yes:
+            self.yd.job.start(lambda say: packages.daemon_install(say, gui=True)
+                              or "Installed. Sign in on the Account page.")
+            self.refresh()
+
+    def _daemon_remove(self):
+        other = "" if self._st.get("state") not in (None, "stopped") else \
+            " The app's own engine is not running, so nothing keeps that folder in sync afterwards."
+        if QMessageBox.question(self, "Uninstall Yandex's daemon",
+                                "Remove the yandex-disk program? Your Yandex Disk folder, its files, the sign-in and the "
+                                f"settings stay.{other}") != QMessageBox.Yes:
+            return
+        binary = self._binary
+        self.ctx.daemon.stop_asked_at = time.time()
+
+        def work(say):
+            packages.daemon_uninstall(binary, say, gui=True)
+            return "Removed. Your files are still in their folder."
+        self.yd.job.start(work)
+        self.refresh()
+
+    def _linger(self, on: bool):
+        ok, out = service.set_linger(on)
+        self.linger_note.setText("" if ok else f"Your system asks for an administrator. Run once: {service.LINGER_FIX}")
+        self.linger_note.setVisible(not ok)
+        self.ctx.refresh_service(wait=True)
+        self._engines()
+
+    # the app's own engine
+    def _engine_install(self):
+        ways = packages.engine_ways()
+        if len(ways) == 1:
+            return self._run_install(ways[0][0])
+        m = QMenu(self)
+        for way, text in ways:
+            m.addAction(icons.icon("upload"), text, lambda w=way: self._run_install(w))
+        m.exec(self.me.install.mapToGlobal(self.me.install.rect().bottomLeft()))
+
+    def _run_install(self, way: str):
+        def work(say):
+            was = engine_link.installed()
+            if was and not engine_link.mod("cli").stop():
+                raise packages.Failed("The engine did not stop, so it was not updated.")
+            packages.engine_install(way, say, gui=True)
+            if not engine_link.version():
+                return "Installed. Restart this app to use it."
+            return f"Version {engine_link.version()} is installed."
+        self.me.job.start(work)
+        self.refresh()
+
+    def _engine_remove(self):
+        if QMessageBox.question(self, "Uninstall yandexdisk-engine", "Remove the engine? The files in both folders, the "
+                                "sign-in and the settings stay.") != QMessageBox.Yes:
+            return
+
+        def work(say):
+            packages.engine_uninstall(say, gui=True)
+            return "Removed. Your files are still in their folder."
+        self.me.job.start(work)
+        self.refresh()
+
+    def _service_job(self, on: bool, after: str, start: bool = False):
+        """Turning the service on or off waits for a running transfer, so it happens in a thread."""
+        sv, eng = engine_link.mod("service"), engine_link.mod("cli")
+
+        def work(_say):
+            if not eng.stop():
+                raise packages.Failed("The engine did not stop. Try again in a moment.")
+            ok, out = sv.enable() if on else sv.disable()
+            if not ok:
+                raise packages.Failed(out)
+            if start and not on:
+                eng.start()
+            return after
+        self.me.job.start(work)
+        self.refresh()
+
+    def _engine_login(self, on: bool):
+        running = self._st.get("state") not in (None, "stopped")
+        self._service_job(on, "Starts at every login now." if on else "Does not start at login any more.", running)
+
+    def _engine_off(self):
+        s = self.ctx.settings
+        s.set("engine_off", {"service": self._own_login, "launch": bool(s["engine_autostart"])})
+        s.set("engine_autostart", False)
+        self._service_job(False, "Off. Nothing starts it until you turn it back on.")
+
+    def _engine_on(self):
+        s = self.ctx.settings
+        was = s["engine_off"] or {}
+        s.set("engine_off", {})
+        s.set("engine_autostart", bool(was.get("launch")))
+        if was.get("service"):
+            self._service_job(True, "On again, as it was.")
+        else:
+            self.me.say(self.ctx.start_engine())
+            self.refresh()
+
+    def _save_fields(self):
+        store = engine_link.mod("store")
+        cfg = store.Config.load()
+        old = (dict(vars(cfg)))
+        try:
+            for key, box in self.fields.items():
+                cfg.put(key, box.value() / (100 if key == "max_delete_share" else 1))
+            cfg.put("ignore", self.ignore.toPlainText())
+        except ValueError as e:
+            self.tune_text.setText(str(e))
+            return
+        if vars(cfg) != old:
+            cfg.save()
+            store.send("reload")
+            self.tune_text.setText("Saved.")
+
+    def _open_trash(self):
+        local = engine_link.mod("store").Config.load().local
+        d = Path(local or ".") / ".yandexdisk-engine" / "trash"
+        if local and d.is_dir():
+            self.ctx.open_item(str(d))
+        else:
+            self.tune_text.setText("The local trash is empty.")
+
+    def _reset(self):
+        engine_link.mod("engine").forget()
+        self.tune_text.setText("Done. The next sync compares both sides afresh.")
+
+    def _logout(self):
+        engine_link.mod("auth").sign_out()
         self.refresh()
 
     def _login(self):
@@ -382,9 +694,7 @@ class EnginePage(Page):
         self.refresh()
 
     def _start(self):
-        err = self.ctx.start_engine()
-        if err:
-            self.message.setText(err)
+        self.me.say(self.ctx.start_engine())
 
     def _send(self, command: str):
         engine_link.mod("store").send(command)

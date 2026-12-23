@@ -7,13 +7,26 @@ neither the `yandex-disk` daemon nor a desktop, and nothing but Python 3.10 or n
 > An independent project, not made or endorsed by Yandex. This is an early version: try it on a folder of its
 > own before you trust it with anything important.
 
-```bash
-pip install yandexdisk-engine
+## Install
 
+| Distribution | Command |
+|---|---|
+| Debian, Ubuntu, Mint | `wget https://github.com/bayramkotan/yandexdisk/releases/latest/download/yandexdisk-engine.deb && sudo apt install ./yandexdisk-engine.deb` |
+| Fedora, RHEL 10 | `sudo dnf install https://github.com/bayramkotan/yandexdisk/releases/latest/download/yandexdisk-engine.rpm` |
+| openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm https://github.com/bayramkotan/yandexdisk/releases/latest/download/yandexdisk-engine.rpm` |
+| Arch, CachyOS, Manjaro | `wget https://github.com/bayramkotan/yandexdisk/releases/latest/download/yandexdisk-engine.pkg.tar.zst && sudo pacman -U yandexdisk-engine.pkg.tar.zst` |
+| Any other with Python 3.10 or newer | `pip install yandexdisk-engine` |
+
+The packages are plain Python and fit every processor. They come with a systemd user service.
+
+## Use
+
+```bash
 yandexdisk-engine login                                # sign in with your own app, see below
 yandexdisk-engine setup ~/YandexTest /yandexdisk-engine-test
 yandexdisk-engine sync                                 # once
 yandexdisk-engine start                                # and keep going in the background
+yandexdisk-engine service enable                       # or: start at every login
 yandexdisk-engine status
 ```
 
@@ -49,6 +62,8 @@ login, logout             sign in, remove the token
 setup LOCAL [REMOTE]      choose the two folders
 sync                      sync once
 run, start, stop          keep syncing here, in the background, stop
+service enable|disable    start at every login (systemd user service)
+config [KEY [VALUE]]      show or change a setting
 pause, resume             hold the running sync
 status [--json], log      what is going on, what was done
 confirm-deletes           allow the deletions that are waiting
@@ -56,6 +71,6 @@ keep-files                bring those files back instead
 reset                     forget the last known state; the next sync deletes nothing
 ```
 
-Intervals, limits and ignored names are in `~/.config/yandexdisk-engine/config.json`.
+To remove it, use your package manager or `pip uninstall yandexdisk-engine`. Your files stay.
 
 MIT license.

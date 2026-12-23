@@ -445,12 +445,82 @@ def cmd_filemanager(a) -> int:
 
 def cmd_engine(a) -> int:
     from . import engine_link
-    if a.args[:1] == ["install"]:
-        return engine_link.install_now()
+    if a.args[:1] in (["install"], ["uninstall"]):
+        from . import packages
+        try:
+            if a.args[0] == "uninstall":
+                packages.engine_uninstall()
+                print("Removed. Your files, the sign-in and the settings are still there.")
+                return 0
+            ways = [w for w, _ in packages.engine_ways()]
+            way = a.args[1] if len(a.args) > 1 else ways[0]
+            if way not in ways:
+                print(f"Choose one of: {', '.join(ways)}")
+                return 2
+            packages.engine_install(way)
+            print(f"yandexdisk-engine {engine_link.version()} is installed.")
+            return 0
+        except packages.Failed as e:
+            print(e)
+            return 1
     if not engine_link.version():
         print("yandexdisk-engine is not installed. Install it with: yandexdisk engine install")
         return 1
     return engine_link.mod("cli").main(a.args or ["status"])
+
+
+def cmd_daemon(a) -> int:
+    """Yandex's own daemon as a whole: keep it off, turn it on, install it, remove it."""
+    from . import packages, service
+    from .diagnostics import find_binary
+    s = _settings()
+    try:
+        if a.action == "install":
+            packages.daemon_install()
+            print("Installed. Sign in with: yandexdisk login")
+            return 0
+        if a.action == "uninstall":
+            binary = find_binary(s["binary"])
+            if not binary:
+                print("yandex-disk is not installed.")
+                return 1
+            packages.daemon_uninstall(binary)
+            print("Removed. Your Yandex Disk folder and its files are still there.")
+            return 0
+    except packages.Failed as e:
+        print(e)
+        return 1
+    if a.action == "status":
+        off = "kept off" if s["daemon_off"] else "not kept off"
+        print(f"Program  {find_binary(s['binary']) or 'not installed'}\nState    {_status_now().title}, {off}")
+        return 0
+    if _send("daemon-" + a.action):               # the running app does it and knows about it
+        print("Asked the running app.")
+        return 0
+    if a.action == "off":
+        st = service.state()
+        on = bool(st.installed and st.enabled)
+        fronts = [p for p, active in service.frontend_autostarts() if active]
+        if not s["daemon_off"]:
+            s.set("daemon_off", {"service": on, "frontends": [str(p) for p in fronts],
+                                 "launch": bool(s["start_daemon_on_launch"])})
+        s.set("start_daemon_on_launch", False)
+        for p in fronts:
+            service.disable_frontend_autostart(p)
+        if on:
+            service.disable(now=True)
+        _daemon(["stop"], capture=True)
+        print("Yandex's daemon is off and stays off. Turn it on with: yandexdisk daemon on")
+        return 0
+    was = s["daemon_off"] or {}
+    s.set("daemon_off", {})
+    s.set("start_daemon_on_launch", bool(was.get("launch", True)))
+    from pathlib import Path
+    for p in was.get("frontends", []):
+        service.enable_frontend_autostart(Path(p))
+    if was.get("service"):
+        return main(["service", "enable"])
+    return _daemon(["start", *_cfg_args()])[0]
 
 
 def cmd_service(a) -> int:
@@ -608,6 +678,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "name, then rename back. Default: what worked before")
     p.add_argument("--log", metavar="PATH", help="show what the daemon sent and got back for one file")
     p.set_defaults(func=cmd_repair)
+    p = sub.add_parser("daemon", help="Yandex's own daemon: keep it off, turn it on, install or remove it")
+    p.add_argument("action", choices=["status", "off", "on", "install", "uninstall"], nargs="?", default="status")
+    p.set_defaults(func=cmd_daemon)
     p = sub.add_parser("engine", help="the app's own sync engine: install, or any yandexdisk-engine command")
     p.add_argument("args", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_engine)

@@ -45,6 +45,11 @@ def write_json(path: Path, data, private: bool = False) -> None:
 DEFAULT_REMOTE = "/yandexdisk-engine-test"
 
 
+LIMITS = {"local_seconds": (0.2, 3600, float), "remote_seconds": (1, 86400, float), "transfers": (1, 16, int),
+          "settle_seconds": (0, 600, float), "max_deletes": (0, 100000, int), "max_delete_share": (0, 1, float),
+          "trash_days": (1, 3650, int)}
+
+
 @dataclass
 class Config:
     local: str = ""
@@ -63,7 +68,35 @@ class Config:
     @classmethod
     def load(cls) -> "Config":
         data = read_json(config_dir() / "config.json", {})
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        cfg = cls()
+        for k, v in data.items() if isinstance(data, dict) else ():
+            if k in cls.__dataclass_fields__:
+                try:
+                    cfg.put(k, v)
+                except ValueError:
+                    pass                          # a bad value in the file: keep the default
+        return cfg
+
+    def put(self, key: str, value) -> None:
+        """Set one value, checked. Raises ValueError with a plain explanation."""
+        if key == "ignore":
+            value = value.replace(",", "\n").split("\n") if isinstance(value, str) else value
+            if not isinstance(value, list):
+                raise ValueError("ignore is a list of name patterns")
+            self.ignore = [str(v).strip() for v in value if str(v).strip()]
+        elif key in LIMITS:
+            low, high, kind = LIMITS[key]
+            try:
+                value = kind(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} has to be a number") from None
+            if not low <= value <= high:
+                raise ValueError(f"{key} has to be between {low} and {high}")
+            setattr(self, key, value)
+        elif key in ("local", "remote"):
+            setattr(self, key, str(value))
+        else:
+            raise ValueError(f"There is no setting called {key}")
 
     def save(self) -> None:
         write_json(config_dir() / "config.json", asdict(self))
@@ -230,7 +263,7 @@ def read_events(limit: int = 200) -> list[dict]:
 
 
 # -------------------------------------------------------------------- commands
-COMMANDS = ("sync", "stop", "pause", "resume", "keep")
+COMMANDS = ("sync", "stop", "pause", "resume", "keep", "reload")
 
 
 def send(command: str) -> None:

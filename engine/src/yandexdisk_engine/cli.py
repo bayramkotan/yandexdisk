@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, api, auth, engine, store
+from . import __version__, api, auth, engine, service, store
 
 STATES = {"idle": "Up to date", "checking": "Checking", "syncing": "Syncing", "paused": "Paused",
           "stopped": "Stopped", "offline": "No connection", "login": "Sign-in needed", "held": "Waiting for you",
@@ -110,11 +110,15 @@ def cmd_run(a) -> int:
     lock = _locked()
     if lock is None:
         print("The engine is already running.")
-        return 1
+        return service.BUSY
     try:
         if _need_login():
-            return 1
-        e = engine.Engine()
+            return service.NOT_READY
+        try:
+            e = engine.Engine()
+        except engine.Refused as err:
+            print(err)
+            return service.NOT_READY
         for s in (signal.SIGINT, signal.SIGTERM):
             signal.signal(s, lambda *_: e.stop())
         e.run()
@@ -126,11 +130,22 @@ def cmd_run(a) -> int:
 
 def start_detached() -> None:
     kw = {"creationflags": 0x00000208} if sys.platform == "win32" else {"start_new_session": True}
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        [str(service.lib_dir()), *filter(None, [os.environ.get("PYTHONPATH")])]), PYTHONDONTWRITEBYTECODE="1")
     log = store.state_dir() / "engine.out"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "wb") as out:
         subprocess.Popen([sys.executable, "-m", "yandexdisk_engine", "run"], stdin=subprocess.DEVNULL,
-                         stdout=out, stderr=out, **kw)
+                         stdout=out, stderr=out, env=env, **kw)
+
+
+def start() -> None:
+    """Through systemd when the service is on, on our own otherwise."""
+    if service.enabled():
+        service.systemctl("reset-failed", service.UNIT)
+        if service.systemctl("start", service.UNIT)[0] == 0:
+            return
+    start_detached()
 
 
 def cmd_start(a) -> int:
@@ -140,7 +155,7 @@ def cmd_start(a) -> int:
     if _need_login():
         return 1
     engine.check_pair(store.Config.load().local, store.Config.load().remote)
-    start_detached()
+    start()
     for _ in range(50):
         time.sleep(0.1)
         if store.running():
@@ -150,24 +165,68 @@ def cmd_start(a) -> int:
     return 1
 
 
+def stop(wait: float = 30.0) -> bool:
+    """True once the engine is not running any more."""
+    if not store.running():
+        return True
+    store.send("stop")                            # it ends the request in hand and leaves with code 0
+    end = time.time() + wait
+    while time.time() < end:
+        if not store.running():
+            return True
+        time.sleep(0.1)
+    pid = store.read_json(store.state_dir() / "status.json", {}).get("pid")
+    if pid and sys.platform != "win32":
+        try:
+            os.kill(pid, signal.SIGTERM)          # a long transfer: break it off, the next start repeats it
+        except OSError:
+            pass
+        time.sleep(3)
+    return not store.running()
+
+
 def cmd_stop(a) -> int:
     if not store.running():
         print("The engine is not running.")
         return 0
-    store.send("stop")
-    pid = store.read_json(store.state_dir() / "status.json", {}).get("pid")
-    if pid and sys.platform != "win32":
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    for _ in range(300):
-        if not store.running():
-            print("Stopped.")
-            return 0
-        time.sleep(0.1)
-    print("It is still finishing a request.")
-    return 1
+    ok = stop(3.0)
+    print("Stopped." if ok else "It is still finishing a request.")
+    return 0 if ok else 1
+
+
+def cmd_service(a) -> int:
+    if a.action == "status":
+        print("starts at login" if service.enabled() else "off", "and runs" if service.active() else "")
+        return 0
+    if a.action == "enable" and not store.Config.load().local:
+        print("Choose the folders first: yandexdisk-engine setup LOCAL [REMOTE]")
+        return 1
+    if a.action == "enable":
+        stop()
+        ok, out = service.enable()
+        text = "The engine runs as a service now and starts at every login."
+    else:
+        stop()
+        ok, out = service.disable()
+        text = "The service is off and the engine is stopped."
+    print(text if ok else out)
+    return 0 if ok else 1
+
+
+def cmd_config(a) -> int:
+    cfg = store.Config.load()
+    if a.key and a.value is not None:
+        if a.key in ("local", "remote"):
+            print("Change the folders with: yandexdisk-engine setup LOCAL [REMOTE]")
+            return 1
+        cfg.put(a.key, a.value)
+        cfg.save()
+        store.send("reload")
+    for k in cfg.__dataclass_fields__:
+        if not a.key or k == a.key:
+            v = getattr(cfg, k)
+            print(f"{k} = {', '.join(v) if isinstance(v, list) else v}")
+    return 0
 
 
 def cmd_command(a) -> int:
@@ -257,6 +316,11 @@ def main(argv: list[str] | None = None) -> int:
     add("run", cmd_run, "keep syncing in this terminal")
     add("start", cmd_start, "keep syncing in the background")
     add("stop", cmd_stop, "stop the background sync")
+    add("service", cmd_service, "start at every login, as a systemd user service").add_argument(
+        "action", choices=["enable", "disable", "status"], nargs="?", default="status")
+    p = add("config", cmd_config, "show or change settings: config, config KEY, config KEY VALUE")
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
     for c, t in (("pause", "hold the running sync"), ("resume", "go on after a pause")):
         add(c, cmd_command, t).set_defaults(command=c)
     add("status", cmd_status, "what is going on").add_argument("--json", action="store_true")
@@ -267,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         return a.func(a)
-    except (engine.Refused, engine.Hold, auth.AuthError, api.ApiError) as e:
+    except (engine.Refused, engine.Hold, auth.AuthError, api.ApiError, ValueError) as e:
         print(e)
         return 1
     except KeyboardInterrupt:

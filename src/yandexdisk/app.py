@@ -123,7 +123,7 @@ class Context(QObject):
         self._svc_timer.start(15000)
         if self.settings["start_daemon_on_launch"]:
             QTimer.singleShot(1500, self._autostart_daemon)
-        if self.settings["engine_autostart"]:
+        if self.settings["engine_autostart"] and not self.settings["engine_off"]:
             QTimer.singleShot(2000, self.start_engine)
         if not hidden or page:
             self.show_page(page)
@@ -364,6 +364,7 @@ class Context(QObject):
             ok, out = service.enable(now=True)
             self.log("info" if ok else "error", f"Service enabled: {out}" if ok else f"Could not enable service: {out}")
         else:
+            self.daemon.stop_asked_at = time.time()
             ok, out = service.disable(now=True)
             self.log("info" if ok else "error", "Service disabled" if ok else f"Could not disable service: {out}")
             if ok and self.settings["start_daemon_on_launch"]:
@@ -457,7 +458,8 @@ class Context(QObject):
 
     def _guard(self, old: str, new: str):
         """Sync guardian: if the daemon dies without anyone having stopped it, start it again."""
-        if new != S.STOPPED or old not in S.ACTIVE_STATES or not self.settings["keep_sync_running"]:
+        if new != S.STOPPED or old not in S.ACTIVE_STATES or not self.settings["keep_sync_running"] \
+                or self.settings["daemon_off"]:
             return
         if self.daemon.use_service():
             return                              # systemd restarts it
@@ -639,6 +641,10 @@ class Context(QObject):
             self.daemon.sync()
         elif cmd == "toggle":
             self.toggle_daemon()
+        elif cmd in ("daemon-off", "daemon-on"):
+            err = self.keep_daemon_off() if cmd == "daemon-off" else self.turn_daemon_on()
+            if err:
+                self.notify("Yandex Disk", err, "warn", force=True)
         elif cmd == "fm":
             from . import filemanager
             self.file_action(*filemanager.decode(arg))
@@ -680,6 +686,38 @@ class Context(QObject):
             cfg.exclude_dirs += rels
             self.save_ydconfig(cfg)
 
+    def keep_daemon_off(self) -> str:
+        """Stop Yandex's daemon and everything that would start it again. Returns an error text or ''."""
+        from .diagnostics import scan_processes
+        st = self.service_state
+        fronts = [str(p) for p, active in service.frontend_autostarts() if active]
+        if not self.settings["daemon_off"]:
+            self.settings.set("daemon_off", {"service": bool(st.installed and st.enabled), "frontends": fronts,
+                                             "launch": bool(self.settings["start_daemon_on_launch"])})
+        self.settings.set("start_daemon_on_launch", False)
+        self.daemon.stop_asked_at = time.time()
+        for p in fronts:
+            service.disable_frontend_autostart(Path(p))
+        service.quit_frontends([pid for pid, _ in scan_processes()[1]])
+        err = self.set_service(False) if st.installed and st.enabled else ""
+        if self.daemon.status.running:
+            self.daemon.stop()
+        self.log("info", "Yandex's daemon is off and stays off")
+        return err
+
+    def turn_daemon_on(self) -> str:
+        """Undo keep_daemon_off: everything is as it was before."""
+        was = self.settings["daemon_off"] or {}
+        self.settings.set("daemon_off", {})
+        self.settings.set("start_daemon_on_launch", bool(was.get("launch", True)))
+        for p in was.get("frontends", []):
+            service.enable_frontend_autostart(Path(p))
+        self.log("info", "Yandex's daemon is on again")
+        if was.get("service"):
+            return self.set_service(True)
+        self.daemon.start()
+        return ""
+
     def start_engine(self) -> str:
         """Start yandexdisk-engine in the background. Returns an error text, or ''."""
         from . import engine_link
@@ -693,7 +731,7 @@ class Context(QObject):
                 return "The engine is not signed in yet."
             cfg = store.Config.load()
             eng.check_pair(cfg.local, cfg.remote)
-            engine_link.mod("cli").start_detached()
+            engine_link.mod("cli").start()
         except (eng.Refused, OSError) as e:
             self.log("warn", f"The engine did not start: {e}")
             return str(e)

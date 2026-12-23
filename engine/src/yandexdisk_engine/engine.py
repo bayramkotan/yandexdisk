@@ -649,6 +649,11 @@ class Engine:
             force = "sync" in cmds
             if "stop" in cmds:
                 break
+            if "reload" in cmds:                  # new settings; the folders stay what they are
+                new = store.Config.load()
+                new.local, new.remote = self.cfg.local, self.cfg.remote
+                self.cfg = new
+                next_remote = 0.0
             if "keep" in cmds:
                 self.index.drop(*[h.split(":", 1)[1] for h in self.status["held"]])
                 force = True

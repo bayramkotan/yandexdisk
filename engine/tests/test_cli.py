@@ -23,7 +23,7 @@ def test_setup_start_status_stop(fake, tmp_path):
         assert time.time() < end, cli("status")
         time.sleep(0.2)
     code, out = cli("run")
-    assert code == 1 and "already" in out
+    assert code == 75 and "already" in out
     assert json.loads(cli("status", "--json")[1])["remote"] == "/t/deep"
     assert "uploaded" in cli("log")[1]
     assert cli("stop")[0] == 0 and not store.running()

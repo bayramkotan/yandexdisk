@@ -74,7 +74,7 @@ class Updater(QObject):
     def _pip_args(self) -> list[str]:
         spec = f"yandexdisk=={self.latest}" if self.latest else "yandexdisk"
         base = ["-m", "pip", "install", "--upgrade", "--disable-pip-version-check", spec]
-        if engine_link.version():
+        if engine_link.pip_version():
             base.append(engine_link.PACKAGE)
         return [base,
                 base + ["--break-system-packages"],

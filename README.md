@@ -36,11 +36,21 @@ The interface and the program that moves the files are separate. Install what yo
 |---|---|
 | Tray app with Yandex's own daemon | `yandex-disk` + `pip install yandexdisk` |
 | Tray app with the app's own engine as well | `pip install "yandexdisk[engine]"`, or Settings, Sync engine, Install |
-| Only the engine, no interface (a server, a script) | `pip install yandexdisk-engine` |
+| Only the engine, no interface (a server, a script) | the .deb, .rpm or Arch package below, or `pip install yandexdisk-engine` |
 
 `yandexdisk-engine` syncs one folder over the Yandex Disk REST API and always sends changed files whole.
 It is new; give it a folder of its own, outside the one that Yandex's daemon syncs. See
-[engine/README.md](engine/README.md).
+[engine/README.md](engine/README.md) for the packages of each distribution.
+
+Settings, Sync engine has the same controls for both engines: start, stop, keep off (stops it and switches off
+everything that would start it again), start at login as a background service, start with the app, install and
+uninstall. Uninstalling never touches your files. In a terminal:
+
+```bash
+yandexdisk daemon off          # Yandex's daemon: off, on, install, uninstall, status
+yandexdisk engine install      # the app's engine: install [package|pip], uninstall
+yandexdisk engine service enable
+```
 
 3. Start it.
 

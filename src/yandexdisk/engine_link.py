@@ -1,18 +1,17 @@
-"""The bridge to yandexdisk-engine, a separate package. The app works without it."""
+"""The bridge to yandexdisk-engine, a separate program. The app works without it."""
 from __future__ import annotations
 
 import importlib
 import importlib.metadata
-import subprocess
+import re
 import sys
-
-from PySide6.QtCore import QObject, QProcess, Signal
+from pathlib import Path
 
 PACKAGE = "yandexdisk-engine"
+SYSTEM_LIB = Path("/usr/lib/yandexdisk-engine")       # where the .deb, .rpm and Arch packages put it
 
 
-def version() -> str:
-    """Installed version, or '' when the engine is not installed."""
+def pip_version() -> str:
     importlib.invalidate_caches()
     try:
         return importlib.metadata.version(PACKAGE)
@@ -20,7 +19,37 @@ def version() -> str:
         return ""
 
 
+def package_version() -> str:
+    try:
+        text = (SYSTEM_LIB / "yandexdisk_engine" / "__init__.py").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(r'__version__ = "(.+?)"', text)
+    return m.group(1) if m else ""
+
+
+def installed() -> dict[str, str]:
+    """How the engine is installed: {"pip": version, "package": version}. pip's copy is used first."""
+    return {k: v for k, v in (("pip", pip_version()), ("package", package_version())) if v}
+
+
+def version() -> str:
+    """The version in use, or '' when the engine is not installed."""
+    ways = installed()
+    return next(iter(ways.values()), "")
+
+
+def forget_modules() -> None:
+    """After installing or removing: the next use loads what is on the disk now."""
+    for name in [n for n in sys.modules if n.split(".")[0] == "yandexdisk_engine"]:
+        del sys.modules[name]
+    importlib.invalidate_caches()
+
+
 def mod(name: str):
+    lib = str(SYSTEM_LIB)
+    if not pip_version() and package_version() and lib not in sys.path:
+        sys.path.append(lib)
     return importlib.import_module(f"yandexdisk_engine.{name}")
 
 
@@ -32,56 +61,3 @@ def pip_attempts(spec: list[str]) -> list[list[str]]:
 def pip_retry(out: str, attempt: int) -> bool:
     return ("externally-managed-environment" in out and attempt == 0) or \
         (("Permission denied" in out or "Errno 13" in out) and attempt < 2)
-
-
-def install_now() -> int:
-    """For the terminal."""
-    for n, args in enumerate(pip_attempts([PACKAGE])):
-        p = subprocess.run([sys.executable, *args], capture_output=True, text=True)
-        out = p.stdout + p.stderr
-        if p.returncode == 0 or not pip_retry(out, n):
-            print(out.strip())
-            return p.returncode
-    return 1
-
-
-class Installer(QObject):
-    line = Signal(str)
-    done = Signal(bool, str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.proc: QProcess | None = None
-
-    def start(self):
-        if self.proc is None:
-            self._run(0)
-
-    def _run(self, attempt: int):
-        p = QProcess(self)
-        p.setProcessChannelMode(QProcess.MergedChannels)
-        buf: list[str] = []
-
-        def read():
-            text = bytes(p.readAll()).decode("utf-8", "replace")
-            buf.append(text)
-            last = [ln for ln in text.splitlines() if ln.strip()]
-            if last:
-                self.line.emit(last[-1].strip())
-
-        def finished(code, _s=None):
-            read()
-            self.proc = None
-            p.deleteLater()
-            out = "".join(buf)
-            if code == 0:
-                self.done.emit(True, "")
-            elif pip_retry(out, attempt):
-                self._run(attempt + 1)
-            else:
-                err = [ln for ln in out.splitlines() if ln.startswith("ERROR")]
-                self.done.emit(False, err[-1] if err else "pip could not install it.")
-        p.readyRead.connect(read)
-        p.finished.connect(finished)
-        self.proc = p
-        p.start(sys.executable, pip_attempts([PACKAGE])[attempt])

@@ -74,6 +74,73 @@ jobs:
           name: dist-engine
           path: dist-engine/
 
+  linux-packages:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - name: Packaging tools
+        run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools zstd
+      - name: Build .deb, .rpm and Arch package of the engine
+        run: python3 engine/packaging/build.py packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: packages/
+
+  distros:
+    needs: linux-packages
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:stable
+            install: apt-get update && apt-get install -y ./yandexdisk-engine.deb
+            remove: apt-get remove -y yandexdisk-engine
+          - image: ubuntu:24.04
+            install: apt-get update && apt-get install -y ./yandexdisk-engine.deb
+            remove: apt-get remove -y yandexdisk-engine
+          - image: fedora:latest
+            install: dnf install -y ./yandexdisk-engine.rpm
+            remove: dnf remove -y yandexdisk-engine
+          - image: opensuse/tumbleweed
+            install: zypper --non-interactive install --allow-unsigned-rpm ./yandexdisk-engine.rpm
+            remove: zypper --non-interactive remove yandexdisk-engine
+          - image: archlinux:latest
+            install: pacman -Syu --noconfirm && pacman -U --noconfirm ./yandexdisk-engine.pkg.tar.zst
+            remove: pacman -R --noconfirm yandexdisk-engine
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-packages
+          path: packages/
+      - name: Install, run and remove on ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/packages:/p:ro" -w /p ${{ matrix.image }} sh -ec '
+            ${{ matrix.install }}
+            yandexdisk-engine --version
+            yandexdisk-engine status
+            test -f /usr/lib/systemd/user/yandexdisk-engine.service
+            ${{ matrix.remove }}
+            test ! -e /usr/bin/yandexdisk-engine'
+
+  packages-release:
+    needs: [distros, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-packages
+          path: packages/
+      - name: Add the Linux packages to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version || github.ref_name }}
+        run: gh release upload "$TAG" packages/* --clobber --repo "${{ github.repository }}"
+
   engine:
     needs: build
     runs-on: ubuntu-latest
