@@ -48,6 +48,7 @@ DEFAULTS: dict[str, Any] = {
     "keep_sync_running": True,          # start the daemon again when it dies without being stopped
     "oauth_client_id": "",              # app registered at oauth.yandex.com, for the profile
     "oauth_client_secret": "",
+    "engine_autostart": False,          # start yandexdisk-engine together with the app
     "check_updates": True,
     "last_update_check": 0.0,
     "skip_version": "",

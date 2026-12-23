@@ -198,7 +198,10 @@ class StatusDot(QWidget):
         self.setFixedSize(size, size)
 
     def set_state(self, state: str):
-        self._c = QColor(icons.STATE_COLORS.get(state, "#8D95A3"))
+        self.set_color(icons.STATE_COLORS.get(state, "#8D95A3"))
+
+    def set_color(self, color: str):
+        self._c = QColor(color)
         self.update()
 
     def paintEvent(self, _):

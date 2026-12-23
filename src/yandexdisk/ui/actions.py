@@ -97,6 +97,8 @@ class ActionHub(QObject):
           "indicator yandex-disk-indicator single one instance", enabled=lambda: svc().available)
         c("quit_others", "Quit other Yandex Disk apps", "Service", self._quit_others, "quit", "",
           "indicator yandex-disk-indicator", enabled=lambda: bool(diagnostics.scan_processes()[1]))
+        c("engine_page", "Sync engine", "Service", lambda: ctx.show_page("engine"), "sync", "",
+          "own engine rest api yandexdisk-engine install choose")
         c("svc_page", "Service settings", "Service", lambda: ctx.show_page("service"), "restart", "", "systemd")
 
         # Tools

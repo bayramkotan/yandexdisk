@@ -123,6 +123,8 @@ class Context(QObject):
         self._svc_timer.start(15000)
         if self.settings["start_daemon_on_launch"]:
             QTimer.singleShot(1500, self._autostart_daemon)
+        if self.settings["engine_autostart"]:
+            QTimer.singleShot(2000, self.start_engine)
         if not hidden or page:
             self.show_page(page)
         self.app.aboutToQuit.connect(self._about_to_quit)
@@ -677,6 +679,26 @@ class Context(QObject):
                 return
             cfg.exclude_dirs += rels
             self.save_ydconfig(cfg)
+
+    def start_engine(self) -> str:
+        """Start yandexdisk-engine in the background. Returns an error text, or ''."""
+        from . import engine_link
+        if not engine_link.version():
+            return "yandexdisk-engine is not installed."
+        eng, store = engine_link.mod("engine"), engine_link.mod("store")
+        if store.running():
+            return ""
+        try:
+            if not engine_link.mod("auth").signed_in():
+                return "The engine is not signed in yet."
+            cfg = store.Config.load()
+            eng.check_pair(cfg.local, cfg.remote)
+            engine_link.mod("cli").start_detached()
+        except (eng.Refused, OSError) as e:
+            self.log("warn", f"The engine did not start: {e}")
+            return str(e)
+        self.log("info", f"yandexdisk-engine started for {cfg.local}")
+        return ""
 
     def quit(self, stop_daemon: bool | None = None):
         if self.settings["confirm_quit"]:

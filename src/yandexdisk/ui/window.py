@@ -9,6 +9,7 @@ from .. import icons
 from .pages.activity import ActivityPage, PublishedPage
 from .pages.overview import OverviewPage
 from .pages.stuck import StuckPage
+from .pages.engine import EnginePage
 from .pages.storage import StoragePage
 from .pages.service_page import ServicePage
 from .pages.daemonlog import DaemonLogPage
@@ -20,7 +21,7 @@ from .widgets import StatusDot, button, label
 
 GROUPS = [
     ("", [OverviewPage, ActivityPage, StuckPage, StoragePage, PublishedPage]),
-    ("Settings", [GeneralPage, ServicePage, AccountPage, FoldersPage, ExclusionsPage, NetworkPage, NotificationsPage,
+    ("Settings", [GeneralPage, EnginePage, ServicePage, AccountPage, FoldersPage, ExclusionsPage, NetworkPage, NotificationsPage,
                   AppearancePage]),
     ("Help", [DiagnosticsPage, DaemonLogPage, ConsolePage, AboutPage]),
 ]

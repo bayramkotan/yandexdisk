@@ -24,6 +24,7 @@ _P = {
     "log": '<path d="M7 3.5h7l4 4v13H7z"/><path d="M14 3.5v4h4M9.5 12h6M9.5 15.5h6"/>',
     "about": '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.5v.5"/>',
     "sync": '<path d="M19 8.5A7.5 7.5 0 0 0 5.6 7.4M5 15.5a7.5 7.5 0 0 0 13.4 1.1"/><path d="M19 4.5v4h-4M5 19.5v-4h4"/>',
+    "pause": '<path d="M8.5 6v12M15.5 6v12"/>',
     "play": '<path d="M8 5.5v13l10.5-6.5z"/>',
     "stop": '<rect x="6.5" y="6.5" width="11" height="11" rx="1.5"/>',
     "restart": '<path d="M5 12a7 7 0 1 0 2.1-5"/><path d="M5 4v4h4"/>',

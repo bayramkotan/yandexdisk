@@ -28,6 +28,20 @@ files, share public links, edit excluded folders and the proxy, sign in, and fin
    npm install -g yandexdisk-js
    ```
 
+### Choose your sync engine
+
+The interface and the program that moves the files are separate. Install what you need:
+
+| You want | Install |
+|---|---|
+| Tray app with Yandex's own daemon | `yandex-disk` + `pip install yandexdisk` |
+| Tray app with the app's own engine as well | `pip install "yandexdisk[engine]"`, or Settings, Sync engine, Install |
+| Only the engine, no interface (a server, a script) | `pip install yandexdisk-engine` |
+
+`yandexdisk-engine` syncs one folder over the Yandex Disk REST API and always sends changed files whole.
+It is new; give it a folder of its own, outside the one that Yandex's daemon syncs. See
+[engine/README.md](engine/README.md).
+
 3. Start it.
 
    ```bash

@@ -110,3 +110,18 @@ def test_cli_status_with_fake(fake, capsys):
     assert cli.main(["status"]) == 0
     out = capsys.readouterr().out
     assert "Up to date" in out and "412 GB of 1.0 TB" in out
+
+
+def test_engine_options_are_passed_on(monkeypatch):
+    from yandexdisk import engine_link
+    got = []
+
+    class Cli:
+        @staticmethod
+        def main(args):
+            got.append(args)
+            return 0
+    monkeypatch.setattr(engine_link, "version", lambda: "0.1.3")
+    monkeypatch.setattr(engine_link, "mod", lambda name: Cli)
+    assert cli.main(["engine", "--version"]) == 0 and cli.main(["engine"]) == 0
+    assert got == [["--version"], ["status"]]

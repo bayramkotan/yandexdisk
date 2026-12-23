@@ -12,7 +12,7 @@ from . import __version__
 
 VERSION_FLAGS = {"-v", "-V", "--version", "--Version", "-version", "--VERSION", "version"}
 
-PAGES = ["overview", "activity", "stuck", "storage", "published", "general", "service", "daemonlog", "account", "folders", "exclusions", "network",
+PAGES = ["overview", "activity", "stuck", "storage", "published", "general", "engine", "service", "daemonlog", "account", "folders", "exclusions", "network",
          "notifications", "appearance", "diagnostics", "console", "about"]
 
 
@@ -226,8 +226,22 @@ def _sync_dir(st) -> str:
     return st.path or os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
 
 
+def _say(text: str) -> None:
+    """Print without ever failing: `| tee` or `| head` may be gone by the time we speak."""
+    try:
+        print(text, flush=True)
+    except (BrokenPipeError, OSError):
+        pass
+
+
 def cmd_repair(a) -> int:
+    import signal
     import time
+
+    def interrupted(*_):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, signal.SIGHUP):     # a closed terminal is an interruption too
+        signal.signal(sig, interrupted)
     from . import heal, synclog
     if a.restore:
         res = heal.recover()
@@ -301,21 +315,27 @@ def cmd_repair(a) -> int:
         except heal.Busy as e:
             print(e)
             return 1
-        shown, last_status, status = 0, 0.0, None
+        shown, last_status, status, last_word = 0, 0.0, None, time.time()
         try:
             while True:
                 for _, line in eng.events[shown:]:
-                    print(line, flush=True)
+                    _say(line)
+                    last_word = time.time()
                 shown = len(eng.events)
+                if time.time() - last_word > 10:
+                    last_word = time.time()
+                    _say(f"  {eng.phase} ({int(eng.elapsed)} s)")
                 if time.time() - last_status > 3:
                     status, last_status = _status_now(), time.time()
                 if not eng.tick(status):
                     break
                 time.sleep(0.2)
         except KeyboardInterrupt:
-            print("\nInterrupted, putting the files back")
-            eng.cancel()
+            eng.cancel()                    # first the files, then the words: the output may be gone
+            _say("\nInterrupted. Every file is back in its place.")
             return 130
+        finally:
+            eng.close()                     # whatever went wrong, no file stays out of the folder
         for _, line in eng.events[shown:]:
             print(line)
         for j in eng.jobs:
@@ -423,6 +443,16 @@ def cmd_filemanager(a) -> int:
     return 0
 
 
+def cmd_engine(a) -> int:
+    from . import engine_link
+    if a.args[:1] == ["install"]:
+        return engine_link.install_now()
+    if not engine_link.version():
+        print("yandexdisk-engine is not installed. Install it with: yandexdisk engine install")
+        return 1
+    return engine_link.mod("cli").main(a.args or ["status"])
+
+
 def cmd_service(a) -> int:
     from . import service
     if not service.available():
@@ -500,7 +530,10 @@ def cmd_shortcuts(a) -> int:
 
 
 def cmd_update(a) -> int:
+    from . import engine_link
     base = [sys.executable, "-m", "pip", "install", "--upgrade", "yandexdisk"]
+    if engine_link.version():
+        base.append(engine_link.PACKAGE)
     p = subprocess.run(base, capture_output=True, text=True)
     if p.returncode != 0 and "externally-managed-environment" in (p.stdout + p.stderr):
         p = subprocess.run(base + ["--break-system-packages"], capture_output=True, text=True)
@@ -575,6 +608,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "name, then rename back. Default: what worked before")
     p.add_argument("--log", metavar="PATH", help="show what the daemon sent and got back for one file")
     p.set_defaults(func=cmd_repair)
+    p = sub.add_parser("engine", help="the app's own sync engine: install, or any yandexdisk-engine command")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_engine)
     p = sub.add_parser("service", help="run the daemon as a systemd user service")
     p.add_argument("action", choices=["status", "install", "enable", "disable", "remove", "start", "stop",
                                       "restart", "logs", "linger"])
@@ -590,6 +626,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw[:1] == ["engine"]:               # everything after it belongs to the engine, options too
+        return cmd_engine(argparse.Namespace(args=raw[1:]))
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in VERSION_FLAGS:
         print(f"yandexdisk {__version__}")

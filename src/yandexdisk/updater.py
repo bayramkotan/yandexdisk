@@ -9,7 +9,7 @@ import urllib.request
 
 from PySide6.QtCore import QObject, QProcess, Signal
 
-from . import __version__
+from . import __version__, engine_link
 
 PYPI = "https://pypi.org/pypi/yandexdisk/json"
 
@@ -74,6 +74,8 @@ class Updater(QObject):
     def _pip_args(self) -> list[str]:
         spec = f"yandexdisk=={self.latest}" if self.latest else "yandexdisk"
         base = ["-m", "pip", "install", "--upgrade", "--disable-pip-version-check", spec]
+        if engine_link.version():
+            base.append(engine_link.PACKAGE)
         return [base,
                 base + ["--break-system-packages"],
                 base + ["--user", "--break-system-packages"]][self._attempt]

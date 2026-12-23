@@ -47,18 +47,21 @@ def round_avatar(path: str, size: int = 72, initials: str = "", colors: dict | N
 
 class ConnectDialog(QDialog):
     """Shows the code to type at oauth.yandex.com/device and waits for the token."""
+    TITLE = "Connect your Yandex profile"
+    LEAD = ("Open the page, sign in to Yandex if asked, and type this code. The app only reads "
+            "your name, photo, e-mail and Disk numbers.")
+    DONE = "Yandex profile connected"
 
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
         self.ctx = ctx
-        self.setWindowTitle("Connect your Yandex profile")
+        self.setWindowTitle(self.TITLE)
         self.setMinimumWidth(520)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 24, 28, 24)
         lay.setSpacing(10)
-        lay.addWidget(label("Connect your Yandex profile", "PageTitle"))
-        lay.addWidget(label("Open the page, sign in to Yandex if asked, and type this code. The app only reads "
-                            "your name, photo, e-mail and Disk numbers.", "PageLead", wrap=True))
+        lay.addWidget(label(self.TITLE, "PageTitle"))
+        lay.addWidget(label(self.LEAD, "PageLead", wrap=True))
         self.code = label("…", "Big", select=True)
         lay.addWidget(self.code)
         self.url = ""
@@ -110,7 +113,7 @@ class ConnectDialog(QDialog):
     def _done(self, ok: bool, msg: str):
         self.status.setText(msg)
         if ok:
-            self.ctx.log("info", "Yandex profile connected")
+            self.ctx.log("info", self.DONE)
             QTimer.singleShot(600, self.accept)
 
     def reject(self):
