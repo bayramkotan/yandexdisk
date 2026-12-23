@@ -48,6 +48,7 @@ class Daemon(QObject):
         self._pending_state: str | None = None
         self._pending_since = 0.0
         self.use_service = lambda: False      # set by the app: True when systemd runs the daemon
+        self.stop_asked_at = 0.0              # when this app last asked the daemon to stop
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
 
@@ -192,6 +193,7 @@ class Daemon(QObject):
             self._spawn(["start", *self._config_args()], done, "start")
 
     def stop(self, cb: Callback | None = None) -> None:
+        self.stop_asked_at = time.time()
         def done(code, out):
             QTimer.singleShot(300, self.refresh)
             if cb:

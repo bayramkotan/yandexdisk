@@ -95,15 +95,18 @@ def fake(tmp_path, monkeypatch):
     exe.write_text(f"#!/bin/sh\nexec {sys.executable} {src} \"$@\"\n")
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("YANDEXDISK_BINARY", str(exe))
-    monkeypatch.setenv("FAKE_YD_STATE", str(tmp_path / "state"))
+    monkeypatch.setenv("FAKE_YD_DIR", str(tmp_path / "disk"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-    return tmp_path
+    yield tmp_path
+    cli.main(["stop"])
 
 
 def test_cli_status_with_fake(fake, capsys):
+    import time
     assert cli.main(["status"]) == 3
     assert cli.main(["start"]) == 0
+    time.sleep(1.2)
     capsys.readouterr()
     assert cli.main(["status"]) == 0
     out = capsys.readouterr().out
-    assert "Syncing" in out and "412 GB of 1.0 TB" in out
+    assert "Up to date" in out and "412 GB of 1.0 TB" in out

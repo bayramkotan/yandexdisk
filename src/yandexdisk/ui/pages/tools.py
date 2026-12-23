@@ -34,8 +34,12 @@ class DiagnosticsPage(Page):
         self.b_run.clicked.connect(self.run)
         b_copy = button("Copy report", "copy")
         b_copy.clicked.connect(lambda: self.ctx.copy(diagnostics.report(self.checks), "Report copied"))
+        b_save = button("Save support report…", "file",
+                        tip="Checks, daemon status, recent logs and settings in one text file. "
+                            "Passwords and keys are left out.")
+        b_save.clicked.connect(self._save_report)
         self.summary = label("", "Muted")
-        self.body.addLayout(row(self.b_run, b_copy, 12, self.summary))
+        self.body.addLayout(row(self.b_run, b_copy, b_save, 12, self.summary))
         self.list_box = QVBoxLayout()
         self.list_box.setSpacing(0)
         self.body.addSpacing(8)
@@ -87,7 +91,8 @@ class DiagnosticsPage(Page):
             if chk.action:
                 text = {"login": "Sign in", "open_folders": "Open folder settings", "start": "Start sync",
                         "open_network": "Open network settings", "open_exclusions": "Open exclusions",
-                        "open_stuck": "Fix stuck files", "normalize_excludes": "Fix the list",
+                        "open_stuck": "Show stuck files", "open_service": "Open background service",
+                        "normalize_excludes": "Fix the list",
                         "install": "How to install"}.get(chk.action, "Fix")
                 b = button(text)
                 b.clicked.connect(lambda _=False, a=chk.action: self._action(a))
@@ -106,6 +111,22 @@ class DiagnosticsPage(Page):
             self.summary.setText(f"No problems found, checked at {when}")
         self.ctx.diagnosticsDone.emit(fails, warns)
 
+    def _save_report(self):
+        import os
+        from ... import support
+        name = os.path.join(os.path.expanduser("~"), f"yandexdisk-report-{time.strftime('%Y%m%d-%H%M')}.txt")
+        path, _ = QFileDialog.getSaveFileName(self, "Save support report", name, "Text files (*.txt)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(support.build(self.ctx.settings, self.checks or None))
+        except OSError as e:
+            self.summary.setText(f"Could not write {path}: {e.strerror or e}")
+            return
+        self.ctx.log("info", f"Support report written to {path}")
+        self.summary.setText(f"Report saved to {path}")
+
     def _action(self, a: str):
         ctx = self.ctx
         if a == "login":
@@ -120,6 +141,8 @@ class DiagnosticsPage(Page):
             ctx.show_page("exclusions")
         elif a == "open_stuck":
             ctx.show_page("stuck")
+        elif a == "open_service":
+            ctx.show_page("service")
         elif a == "normalize_excludes":
             cfg = ctx.load_ydconfig()
             ctx.save_ydconfig(cfg)

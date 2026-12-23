@@ -41,17 +41,17 @@ DEFAULTS: dict[str, Any] = {
     "window_geometry": "",
     "last_page": "overview",
     "show_hidden_in_activity": False,
-    "auto_repair": False,               # re-upload stuck files without asking
-    "auto_repair_after": 2,             # ... once a file has failed this many times
-    "auto_repair_cooldown": 60,         # minutes before the same file is tried again
+    "auto_repair": True,                # upload refused files again without asking
+    "auto_repair_after": 1,             # ... once the daemon has given up on a file this many times
     "auto_repair_notify": True,
     "repair_restart_daemon": False,     # restarting makes the daemon index the whole folder again
+    "keep_sync_running": True,          # start the daemon again when it dies without being stopped
     "oauth_client_id": "",              # app registered at oauth.yandex.com, for the profile
     "oauth_client_secret": "",
     "check_updates": True,
     "last_update_check": 0.0,
     "skip_version": "",
-    "settings_version": 2,
+    "settings_version": 3,
     "shortcut_folder": False,
     "shortcut_app": False,
     "shortcut_service": False,
@@ -82,7 +82,12 @@ class Settings:
             if int(data.get("settings_version", 1)) < 2:
                 # 0.1.1: daemon restarts during repairs caused full re-indexing; off by default now
                 self.data["repair_restart_daemon"] = False
-                self.data["settings_version"] = 2
+            if int(data.get("settings_version", 1)) < 3:
+                # 0.1.2: the repair is safe to run unattended (journal, recovery, back-off), and the
+                # refused uploads come back with every edit, so it is on unless switched off again
+                self.data["auto_repair"] = True
+                self.data["auto_repair_after"] = 1
+                self.data["settings_version"] = 3
 
     def __getitem__(self, key: str) -> Any:
         return self.data.get(key, DEFAULTS.get(key))

@@ -9,7 +9,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QCheckBox, QLineEdit, QPlainTextEdit
 
-from ... import repair
+from ... import synclog
 from ..widgets import Page, button, label, row
 
 _PROBLEM = re.compile(r'(Core ERROR|retry failed item|"\s+[45]\d\d\s*$|error|fail)', re.I)
@@ -53,7 +53,7 @@ class DaemonLogPage(Page):
         b_copy.clicked.connect(lambda: ctx.copy(self.view.toPlainText(), "Log copied"))
         self.body.addLayout(row(b_open, b_copy, 12, self.where))
         self.lines: list[str] = []
-        self.follower: repair.LogFollower | None = None
+        self.follower: synclog.Follower | None = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
 
@@ -64,8 +64,8 @@ class DaemonLogPage(Page):
         p = self._path()
         self.where.setText(str(p))
         if self.follower is None or self.follower.path != p:
-            self.lines = repair.read_log_tail(p, 400 * 1024)[-3000:]
-            self.follower = repair.LogFollower(p)
+            self.lines = synclog.read_tail(p, 400 * 1024)[0][-3000:]
+            self.follower = synclog.Follower(p)
             self._rerender()
         self.timer.start(2000)
 

@@ -13,7 +13,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
-from . import __version__, icons, repair, service, theme, ydconfig
+from . import __version__, heal, icons, service, synclog, theme, ydconfig
 from . import status as S
 from .daemon import Daemon
 from .settings import LOG_FILE, History, Published, Settings
@@ -44,6 +44,7 @@ class Context(QObject):
     serviceChanged = Signal(object)
     settingChanged = Signal(str, object)
     logCleared = Signal()
+    _serviceRead = Signal(object)
 
     def __init__(self, app: QApplication):
         super().__init__()
@@ -62,19 +63,23 @@ class Context(QObject):
         self.daemon.commandFinished.connect(self._on_command)
         self.service_state = service.state()
         self.daemon.use_service = lambda: self.service_state.installed and self.service_state.enabled
+        self._svc_busy = False
+        self._serviceRead.connect(self._apply_service)
         self._svc_timer = QTimer(self)
-        self._svc_timer.timeout.connect(self.refresh_service)
-        self._auto_tried: dict[str, float] = self._load_auto_state()
-        self._auto_last_run = max(self._auto_tried.values(), default=0.0)
-        self._auto_streak = 0          # automatic runs in a row that did not clear the error
-        self._auto_paused = False
-        self._auto_running = False
+        self._svc_timer.timeout.connect(lambda: self.refresh_service())
+        self.heal_memory = heal.Memory()
+        self._synclog: synclog.SyncLog | None = None
+        self._synclog_dir = ""
+        self._auto_runs: list[float] = []      # times of recent automatic repairs
+        self._auto_pending = False
+        self._guard_restarts: list[float] = []
         self.stuck: list = []
-        self._stuck_checked = 0.0
-        self._stuck_key = ""
-        from .repair_runner import Repairer
-        self.repairer = Repairer(self)
-        self.repairer.finished.connect(self._repair_finished)
+        self._stuck_key = None
+        from .healer import Healer
+        self.healer = Healer(self)
+        self.healer.finished.connect(self._heal_finished)
+        self._log_timer = QTimer(self)
+        self._log_timer.timeout.connect(self._poll_log)
         from .updater import Updater
         self.updater = Updater(self)
         self.updater.checked.connect(self._update_checked)
@@ -108,7 +113,8 @@ class Context(QObject):
                              "(GNOME) or use KDE, XFCE, Cinnamon. The control center stays open instead.")
             hidden = False
         self.log("info", f"yandexdisk {__version__} started")
-        QTimer.singleShot(4000, self._check_leftovers)
+        QTimer.singleShot(2500, self.recover_parked)
+        self._log_timer.start(1000)
         QTimer.singleShot(20000, self.updater.maybe_check_daily)
         self._upd_timer = QTimer(self)
         self._upd_timer.timeout.connect(self.updater.maybe_check_daily)
@@ -130,105 +136,137 @@ class Context(QObject):
         if self.tray:
             self.tray.set_update(latest if self.updater.available else "")
 
-    def _check_leftovers(self):
-        sessions = repair.load_sessions()
-        if sessions:
-            n = sum(len(s.parked()) for s in sessions)
-            self.log("warn", f"{n} files are still parked from an unfinished re-upload")
-            self.notify("Yandex Disk", f"{n} files are still parked from an unfinished repair. "
-                                       "Open Stuck files to put them back.", "warn", force=True)
+    # ------------------------------------------------------------ sync log
+    def sync_log(self) -> synclog.SyncLog | None:
+        """The running picture of what the daemon logs. One instance, shared by everything."""
+        d = self.sync_dir()
+        if not d or not os.path.isdir(d):
+            return None
+        if self._synclog is None or self._synclog_dir != d:
+            try:
+                self._synclog = synclog.SyncLog(d)
+                self._synclog_dir = d
+            except OSError as e:
+                self.log("warn", f"Could not read the daemon log: {e}")
+                return None
+        return self._synclog
+
+    def _poll_log(self):
+        log = self.sync_log()
+        if log is None:
+            return
+        before = log.last_state()
+        if log.poll() or self._stuck_key is None:
+            if log.last_state() != before:
+                self.daemon.refresh()          # the daemon changed state: show it now, not at the next poll
+            self.refresh_stuck()
+
+    def recover_parked(self, tell: bool = True) -> dict:
+        """Put back whatever an interrupted repair left out of place."""
+        if self.healer.running:
+            return {"restored": [], "kept": [], "busy": True}
+        res = heal.recover()
+        if res["restored"] or res["kept"]:
+            n = len(res["restored"]) + len(res["kept"])
+            msg = f"Put back {n} file{'s' if n != 1 else ''} that an interrupted repair had left out of place."
+            if res["kept"]:
+                msg += (f" {len(res['kept'])} had been replaced by a newer file meanwhile; the older "
+                        f"cop{'ies are' if len(res['kept']) != 1 else 'y is'} kept in "
+                        f"{heal.kept_dir(self.sync_dir())}.")
+            self.log("warn", msg)
+            if tell:
+                self.notify("Yandex Disk", msg, "warn", force=True)
+        return res
 
     def refresh_stuck(self, force: bool = False):
         st = self.daemon.status
-        now = time.time()
-        if not force and now - self._stuck_checked < 30:
+        log = self.sync_log()
+        found = []
+        if log is not None:
+            log.poll()
+            in_error = st.state == S.ERROR
+            found = log.stuck(st.error_path if in_error else "",
+                              st.errors[-1] if in_error and st.errors else "",
+                              healed=self.heal_memory.healed())
+            # "idle" means the daemon has nothing left to send
+            if st.state == S.IDLE and log.last_state()[1] in ("idle", ""):
+                found = []
+            busy = self.healer.busy_paths()
+            if busy:
+                found = [f for f in found if f.path not in busy]
+        key = tuple((f.path, f.attempts, f.cycles, f.current, f.exists) for f in found)
+        if key == self._stuck_key and not force:
             return
-        self._stuck_checked = now
-        try:
-            found = repair.find_stuck(self.sync_dir(), st.error_path, st.errors[-1] if st.errors else "")
-        except OSError as e:
-            self.log("warn", f"Could not read the daemon log: {e}")
-            found = []
-        # while sync is healthy, only report files the daemon still names
-        if st.state == S.IDLE and not st.error_path:
-            found = []
-        key = "|".join(f.path for f in found)
+        old_paths = {k[0] for k in (self._stuck_key or ())}
+        self._stuck_key = key
         self.stuck = found
-        if key != self._stuck_key:
-            self._stuck_key = key
-            if found:
-                self.log("warn", f"{len(found)} stuck files: " + ", ".join(f.path for f in found[:5]))
+        fresh = [f.path for f in found if f.path not in old_paths]
+        if fresh:
+            self.log("warn", f"{len(found)} stuck file{'s' if len(found) != 1 else ''}: " + ", ".join(fresh[:5]))
         self.stuckChanged.emit(found)
-        self._maybe_auto_repair(found)
+        self._schedule_auto()
 
     # ---------------------------------------------------------- auto repair
-    AUTO_GAP = 10 * 60          # at most one automatic repair every ten minutes
-    AUTO_MAX_STREAK = 2         # then stop and ask the user
+    AUTO_PER_HOUR = 60          # more automatic repairs than this in an hour means something else is wrong
 
-    def _load_auto_state(self) -> dict:
-        import json
-        from .settings import STATE_DIR
-        try:
-            data = json.loads((STATE_DIR / "autorepair.json").read_text(encoding="utf-8"))
-            return {k: float(v) for k, v in data.items()}
-        except (OSError, ValueError, AttributeError):
-            return {}
+    def auto_state(self, f) -> tuple[bool, str]:
+        """(will the automatic repair take this file now?, why not)"""
+        if not f.exists:
+            return False, "Not on this computer"
+        if f.http and not f.delta:
+            return False, "Refused as a full upload; sending it again will not help"
+        if not f.http and f.reason and "server failure" not in f.reason.lower() and not f.current:
+            return False, "Not a server failure; a repair is not the cure"
+        if f.cycles < int(self.settings["auto_repair_after"]) and not (f.current and not f.http):
+            return False, "Waiting for the daemon's own retry first"
+        ok, _wait, why = self.heal_memory.due(f.path, heal.signature(self.sync_dir(), f.path))
+        return ok, why
 
-    def _save_auto_state(self):
-        import json
-        from .settings import STATE_DIR
-        try:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            (STATE_DIR / "autorepair.json").write_text(json.dumps(self._auto_tried), encoding="utf-8")
-        except OSError:
-            pass
+    def _schedule_auto(self):
+        if self.settings["auto_repair"] and self.stuck and not self._auto_pending and not self.healer.running:
+            self._auto_pending = True
+            QTimer.singleShot(2500, self._auto_heal)     # let one sync pass report all its files first
 
-    def _repair_finished(self, res: dict):
-        if not self._auto_running:
-            self._auto_streak = 0          # a manual repair resets the automatic one
-            self._auto_paused = False
+    def _auto_heal(self):
+        self._auto_pending = False
+        if not self.settings["auto_repair"] or self.healer.running or not self.stuck:
             return
-        self._auto_running = False
-        if res.get("still"):
-            self._auto_streak += 1
-        else:
-            self._auto_streak = 0
-        if self._auto_streak >= self.AUTO_MAX_STREAK:
-            self._auto_paused = True
-            self.log("warn", "Automatic repair paused: two automatic repairs in a row did not clear the error")
-            self.notify("Yandex Disk", "Automatic repair is paused because the same files keep failing. "
-                                       "Open Stuck files to look at them.", "warn", force=True)
-
-    def _maybe_auto_repair(self, found: list):
-        s = self.settings
-        if not s["auto_repair"] or not found or self.repairer.running or self._auto_paused:
+        log = self.sync_log()
+        if not self.daemon.status.running or log is None:
             return
-        if time.time() - self._auto_last_run < self.AUTO_GAP:
+        if self.daemon.status.state in (S.NO_NET, S.PAUSED):
             return
-        st = self.daemon.status
-        if st.state != S.ERROR or not st.running:
+        if log.working():
+            self._schedule_auto()
             return
         now = time.time()
-        cooldown = float(s["auto_repair_cooldown"]) * 60
-        after = int(s["auto_repair_after"])
-        picks = [f.path for f in found
-                 if f.exists and (f.attempts >= after or (f.current and f.attempts == 0))
-                 and now - self._auto_tried.get(f.path, 0) > cooldown]
+        self._auto_runs = [t for t in self._auto_runs if now - t < 3600]
+        if len(self._auto_runs) >= self.AUTO_PER_HOUR:
+            if not getattr(self, "_auto_limit_told", False):
+                self._auto_limit_told = True
+                self.log("warn", f"Automatic repair paused for a while: {self.AUTO_PER_HOUR} runs in the last hour")
+            return
+        self._auto_limit_told = False
+        picks = [f.path for f in self.stuck if self.auto_state(f)[0]]
         if not picks:
             return
-        for p in picks:
-            self._auto_tried[p] = now
-        self._auto_last_run = now
-        self._auto_running = True
-        self._save_auto_state()
-        self.log("info", f"Automatic repair: re-uploading {len(picks)} stuck files")
-        if s["auto_repair_notify"]:
-            self.notify("Yandex Disk", f"Re-uploading {len(picks)} stuck file{'s' if len(picks) != 1 else ''} "
-                                       "automatically.")
-        err = self.repairer.start(picks)
+        err = self.healer.start(picks, auto=True)
         if err:
-            self._auto_running = False
             self.log("warn", f"Automatic repair did not start: {err}")
+            return
+        self._auto_runs.append(now)
+
+    def _heal_finished(self, res: dict):
+        self.log("info" if not res["still"] else "warn", f"Repair finished: {res['summary']}")
+        if res["auto"]:
+            n = len(res["fixed"])
+            if res["still"]:
+                self.notify("Yandex Disk", f"{len(res['still'])} file{'s are' if len(res['still']) != 1 else ' is'} "
+                                           "still refused by the server. Open Stuck files to see why.", "warn")
+            elif n and self.settings["auto_repair_notify"]:
+                self.notify("Yandex Disk", f"{n} file{'s' if n != 1 else ''} the server kept refusing "
+                                           f"{'were' if n != 1 else 'was'} uploaded again.")
+        self.refresh_stuck(force=True)
 
     # -------------------------------------------------------------- service
     def take_over(self) -> str:
@@ -244,10 +282,32 @@ class Context(QObject):
             self.log("info", "The service now runs the Yandex Disk daemon")
         return err
 
-    def refresh_service(self):
+    def refresh_service(self, wait: bool = False):
+        """Ask systemd how the service is doing. The periodic check runs in a thread, because
+        systemctl can take its time and must never freeze the window; `wait` is for the moment
+        right after the user changed something."""
+        if wait:
+            self._apply_service(service.state())
+            return
+        if self._svc_busy:
+            return
+        self._svc_busy = True
+
+        def work():
+            try:
+                st = service.state()
+            except Exception:                   # noqa: BLE001 - a failed check is simply skipped
+                st = None
+            self._serviceRead.emit(st)
+        import threading
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_service(self, n):
+        self._svc_busy = False
+        if n is None:
+            return
         old = self.service_state
-        self.service_state = service.state()
-        n = self.service_state
+        self.service_state = n
         self._service_watchdog(n)
         if (old.active, old.enabled, old.installed, old.linger) != (n.active, n.enabled, n.installed, n.linger):
             self.serviceChanged.emit(n)
@@ -306,7 +366,7 @@ class Context(QObject):
             self.log("info" if ok else "error", "Service disabled" if ok else f"Could not disable service: {out}")
             if ok and self.settings["start_daemon_on_launch"]:
                 QTimer.singleShot(1500, lambda: self.daemon.start())
-        self.refresh_service()
+        self.refresh_service(wait=True)
         QTimer.singleShot(1500, self.daemon.refresh)
         return "" if ok else out
 
@@ -350,10 +410,7 @@ class Context(QObject):
 
     # --------------------------------------------------------------- daemon
     def _on_status(self, st: S.DaemonStatus):
-        if st.state == S.ERROR or st.error_path:
-            self.refresh_stuck(force=st.error_path not in self._stuck_key)
-        elif self.stuck and st.state == S.IDLE:
-            self.refresh_stuck(force=True)
+        self.refresh_stuck()
         new = self.history.record(st.last_items)
         if new:
             self._new_this_sync += new
@@ -363,16 +420,22 @@ class Context(QObject):
             if err != self._last_error_notified:
                 self._last_error_notified = err
                 where = f"\n{st.error_path}" if st.error_path else ""
-                self.notify("Yandex Disk error", err + where, "error")
-                self.log("error", f"Daemon error: {err}")
+                self.log("error", f"Daemon error: {err}" + (f" at {st.error_path}" if st.error_path else ""))
+                # a file the automatic repair is about to take is not an alarm; its outcome is the news
+                mine = next((f for f in self.stuck if f.path == st.error_path), None)
+                handled = self.healer.running or (
+                    self.settings["auto_repair"] and mine is not None and self.auto_state(mine)[0])
+                if not handled:
+                    self.notify("Yandex Disk error", err + where, "error")
         elif not st.errors:
             self._last_error_notified = ""
 
     def _on_state(self, old: str, new: str):
         self.log("info", f"State: {S.STATE_TITLES.get(old, old)} → {S.STATE_TITLES.get(new, new)}")
         s = self.settings
-        if self.repairer.running:
-            return          # a repair moves files and restarts the daemon on purpose; stay quiet
+        self._guard(old, new)
+        if self.healer.running:
+            return          # a repair moves files on purpose; stay quiet
         if new == S.IDLE and old in (S.BUSY, S.INDEX):
             items = self._new_this_sync
             if s["notify_new_files"] and items:
@@ -389,6 +452,30 @@ class Context(QObject):
                 self.notify("Yandex Disk", "Sync stopped.")
             elif old in (S.STOPPED, S.STARTING) and new in (S.IDLE, S.BUSY, S.INDEX):
                 self.notify("Yandex Disk", "Sync started.")
+
+    def _guard(self, old: str, new: str):
+        """Sync guardian: if the daemon dies without anyone having stopped it, start it again."""
+        if new != S.STOPPED or old not in S.ACTIVE_STATES or not self.settings["keep_sync_running"]:
+            return
+        if self.daemon.use_service():
+            return                              # systemd restarts it
+        now = time.time()
+        if now - self.daemon.stop_asked_at < 90:
+            return                              # stopped from this app
+        log = self.sync_log()
+        if log is not None:
+            log.poll()
+            if log.stopped_by_client():
+                return                          # stopped from a terminal or another front end
+        self._guard_restarts = [t for t in self._guard_restarts if now - t < 3600]
+        if len(self._guard_restarts) >= 3:
+            self.log("error", "The daemon stopped on its own three times within an hour; not starting it again")
+            self.notify("Yandex Disk", "Sync keeps stopping on its own. Open Diagnostics to see why.", "error",
+                        force=True)
+            return
+        self._guard_restarts.append(now)
+        self.log("warn", "The daemon stopped without being asked to; starting it again")
+        QTimer.singleShot(3000, lambda: self.daemon.status.state == S.STOPPED and self.daemon.start())
 
     def _on_command(self, name: str, code: int, out: str):
         if code != 0 and name in ("start", "stop", "sync") and self.settings["notify_errors"]:
@@ -548,6 +635,48 @@ class Context(QObject):
             self.quit(stop_daemon=arg == "stop")
         elif cmd == "sync":
             self.daemon.sync()
+        elif cmd == "toggle":
+            self.toggle_daemon()
+        elif cmd == "fm":
+            from . import filemanager
+            self.file_action(*filemanager.decode(arg))
+
+    def file_action(self, action: str, paths: list[str]):
+        """An action picked in the file manager's right-click menu."""
+        from . import filemanager as fm
+        base = self.sync_dir()
+        inside = [p for p in paths if fm.rel_in(base, p) is not None]
+        if not inside:
+            self.notify("Yandex Disk", f"That is not inside the Yandex Disk folder ({base}).", "warn", force=True)
+            return
+        if action == "link":
+            for p in inside:
+                self.publish_path(p)
+        elif action == "unlink":
+            for p in inside:
+                self.unpublish_path(p)
+        elif action == "web":
+            self.open_url(fm.web_url(base, inside[0]))
+        elif action == "repair":
+            rels = [r for r in (fm.rel_in(base, p) for p in inside) if r]
+            self.show_page("stuck")
+            err = self.healer.start(rels)
+            if err:
+                self.notify("Yandex Disk", err, "warn", force=True)
+        elif action == "exclude":
+            cfg = self.load_ydconfig()
+            rels = [r for r in (fm.rel_in(base, p) for p in inside if os.path.isdir(p))
+                    if r and r not in cfg.exclude_dirs]
+            if not rels:
+                self.notify("Yandex Disk", "Only folders inside the Yandex Disk folder can be excluded.", "warn",
+                            force=True)
+                return
+            if QMessageBox.question(None, "Do not sync this folder",
+                                    "Stop syncing " + ", ".join(rels) + "?\n\nThe folder stays on Yandex Disk "
+                                    "and on this computer, but changes are no longer synced.") != QMessageBox.Yes:
+                return
+            cfg.exclude_dirs += rels
+            self.save_ydconfig(cfg)
 
     def quit(self, stop_daemon: bool | None = None):
         if self.settings["confirm_quit"]:
@@ -564,6 +693,7 @@ class Context(QObject):
     def _about_to_quit(self):
         if self.window:
             self.settings.set("window_geometry", bytes(self.window.saveGeometry().toBase64()).decode())
+        self.healer.shutdown()
         self.daemon.stop_polling()
         if self.tray:
             self.tray.hide()

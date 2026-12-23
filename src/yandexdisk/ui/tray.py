@@ -177,7 +177,7 @@ class Tray(QSystemTrayIcon):
         self.h_error.setText(f"Error: {err}{where}" if err else "")
         self.h_error.setVisible(bool(err))
         n = len(self.ctx.stuck)
-        self.a_stuck.setText(f"Fix stuck files ({n})" if n else "")
+        self.a_stuck.setText(f"Stuck files ({n})" if n else "")
         self.a_stuck.setVisible(bool(n))
 
         self.a_toggle.setText("Stop sync" if running else "Start sync")

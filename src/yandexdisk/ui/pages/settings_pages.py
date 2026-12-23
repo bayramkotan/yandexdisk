@@ -109,26 +109,46 @@ class GeneralPage(Page):
             self.sc[kind] = cb
             s.addWidget(cb)
 
-        s = self.section("Automatic repair",
-                         "When the Yandex server keeps refusing a file, sync stops in error until the file is "
-                         "re-uploaded from scratch. Let the app do that for you.")
-        s.addWidget(_check(ctx, "auto_repair", "Re-upload stuck files automatically"))
-        f = _form()
-        self.ar_after = QSpinBox()
-        self.ar_after.setRange(1, 50)
-        self.ar_after.setSuffix(" times")
-        self.ar_after.setValue(int(ctx.settings["auto_repair_after"]))
-        self.ar_after.valueChanged.connect(lambda v: ctx.settings.set("auto_repair_after", int(v)))
-        self.ar_cool = QSpinBox()
-        self.ar_cool.setRange(5, 1440)
-        self.ar_cool.setSingleStep(5)
-        self.ar_cool.setSuffix(" min")
-        self.ar_cool.setValue(int(ctx.settings["auto_repair_cooldown"]))
-        self.ar_cool.valueChanged.connect(lambda v: ctx.settings.set("auto_repair_cooldown", int(v)))
-        f.addRow("Start when a file has failed", self.ar_after)
-        f.addRow("Try the same file again after", self.ar_cool)
-        s.addLayout(f)
-        s.addWidget(_check(ctx, "auto_repair_notify", "Tell me when an automatic repair runs"))
+        from ... import filemanager
+        s = self.section("File manager menu",
+                         "Adds a Yandex Disk entry to the right-click menu: copy a public link, open the folder "
+                         "on the web, upload a file again, stop syncing a folder.")
+        found = filemanager.present()
+        self.fm = {}
+        for key, (name, _bins) in filemanager.MANAGERS.items():
+            if key not in found and not filemanager.installed(key):
+                continue
+            cb = QCheckBox(name)
+            cb.setChecked(filemanager.installed(key))
+            cb.clicked.connect(lambda on, k=key: self._file_manager(k, on))
+            self.fm[key] = cb
+            s.addWidget(cb)
+        if not self.fm:
+            s.addWidget(label("No supported file manager found (Dolphin, Files, Nemo, Caja).", "Muted"))
+
+        s = self.section("Keyboard shortcuts",
+                         "Inside this window every command has a shortcut; see the menus. For a shortcut that "
+                         "works everywhere, bind one of these commands in your desktop's keyboard settings. "
+                         "On KDE the same actions are listed under Shortcuts, Yandex Disk, once the app is in "
+                         "the application menu.")
+        for cmd, what in [("yandexdisk sync", "Sync now"), ("yandexdisk toggle", "Start or stop sync"),
+                          ("yandexdisk open", "Open the Yandex Disk folder"),
+                          ("yandexdisk settings stuck", "Show stuck files")]:
+            b = button("Copy", "copy")
+            b.clicked.connect(lambda _=False, c=cmd: ctx.copy(c, "Command copied"))
+            s.addLayout(row(label(cmd, "Mono", select=True), 6, label(what, "Muted"), None, b, stretch_last=True))
+
+        s = self.section("Keeping sync alive",
+                         "When a file on Yandex Disk changes, the daemon sends only the difference. For some "
+                         "files the server answers that with an error, every time, and sync stays stuck on "
+                         "them. The repair makes the daemon upload the whole file again, which the server "
+                         "accepts.")
+        s.addWidget(_check(ctx, "auto_repair", "Repair refused files automatically"))
+        s.addWidget(_check(ctx, "auto_repair_notify", "Tell me when a file was uploaded again"))
+        s.addWidget(_check(ctx, "repair_restart_daemon",
+                           "Allow a repair to restart the daemon when it does not react for two minutes"))
+        s.addWidget(_check(ctx, "keep_sync_running",
+                           "Start sync again when the daemon stops without being asked to"))
 
         s = self.section("Tray icon")
         f = _form()
@@ -187,6 +207,17 @@ class GeneralPage(Page):
         b = button("Browse")
         b.clicked.connect(self._browse_binary)
         s.addLayout(row(self.binary, b, stretch_last=True))
+
+    def _file_manager(self, key: str, on: bool):
+        from ... import filemanager
+        try:
+            paths = filemanager.install(key) if on else filemanager.remove(key)
+        except OSError as e:
+            self.ctx.log("error", f"File manager menu: {e}")
+            self.fm[key].setChecked(filemanager.installed(key))
+            return
+        name = filemanager.MANAGERS[key][0]
+        self.ctx.log("info", f"{name} menu {'added' if on else 'removed'}: " + ", ".join(str(p) for p in paths))
 
     def _autostart(self, on: bool):
         autostart.set_enabled(on)

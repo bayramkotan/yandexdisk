@@ -56,7 +56,7 @@ KDE Plasma, XFCE, Cinnamon, MATE, Budgie and most tiling bar setups work out of 
 | Open Yandex Disk folder / Open on the web | Local folder or disk.yandex.com |
 | Recently synced | Last synced items; each opens, shows in folder, copies a public link or the path |
 | Public links | Share a file or folder, copy recent links, manage links |
-| Fix stuck files (N) | Shown when files can't upload; opens Stuck files |
+| Stuck files (N) | Shown when the server refuses files; opens Stuck files |
 | Check for problems | Runs Diagnostics |
 | Commands and log | Every daemon command plus the full log |
 | Settings | Jumps straight to any settings page |
@@ -76,7 +76,7 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
 | Ctrl+K | Search actions and settings |
 | F5 | Sync now |
 | Ctrl+Shift+P | Start or stop sync |
-| Ctrl+R | Fix stuck files |
+| Ctrl+R | Repair stuck files |
 | Ctrl+D | Check for problems |
 | Ctrl+L / Ctrl+E | Commands and log / run a daemon command |
 | Ctrl+Shift+Del | Clear the log |
@@ -87,18 +87,24 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
 - **Overview** — storage ring with live sync progress, numbers for used, free, trash and file size
   limit, start/stop, sync now, and the latest synced items.
 - **Activity** — every synced item the daemon reported, kept locally, with search and filters.
-- **Stuck files** — files the Yandex server keeps refusing (HTTP 5xx on a delta upload, "server failure"),
-  found in the daemon's own log, with one-click repair: the files are parked outside the folder until the
-  old copies leave the server, uploaded fresh under temporary names the daemon has never seen, then given
-  their own names back. Every step is confirmed from the daemon's log, the daemon is restarted when it
-  sits in its two-minute retry delay, each file shows where it is, a repair can be cancelled at any
-  moment, and past repairs are listed. Nothing is deleted locally. Each file has its own Repair button,
-  "Repair all, one by one" handles one file at a time, and the selected file shows its whole conversation
-  with the server: what the daemon sent, which HTTP answer came back, retries and give-ups.
+- **Stuck files** — when a file that is already on Yandex Disk changes, the daemon sends only the
+  difference (a delta). For some files the server answers that with HTTP 500 every time, and the daemon
+  retries the same delta every two minutes for ever. The app reads the daemon's own log, shows which
+  files are refused and why, and repairs them by making the daemon upload the whole file again: the file
+  is moved out of the folder until the daemon has finished a sync pass without it, then moved back. If
+  the server still gets a delta, the file is uploaded under a temporary name and renamed back. A file
+  counts as repaired only when the log shows the server accepting the upload. The repair runs on its own
+  by default, backs off on a file that keeps failing, and remembers which of the two ways works with
+  your daemon. Every move is journaled: after a crash or a power cut the files go back to their places
+  at the next start. Nothing is ever deleted.
+- **Storage** — what takes space in the Yandex Disk folder: folders by size with drill-down, the largest
+  files, and leftover copies (numbered copies such as "name (2)", conflict copies, temporary names from
+  repairs), each compared with its original. Identical copies can be moved out in one click.
 - **Public links** — share files and folders, copy, open or remove links.
 - **General** — start at login, run sync as a system service, desktop shortcuts (Yandex Disk folder,
-  control center, service page), automatic repair of stuck files, start or stop sync with the app, tray
-  click actions, check intervals, custom path to the daemon program.
+  control center, service page), the right-click menu in the file manager (Dolphin, Files, Nemo, Caja),
+  commands to bind to global keyboard shortcuts, automatic repair, restarting the daemon when it dies
+  without being stopped, tray click actions, check intervals, custom path to the daemon program.
 - **Background service** — runs the daemon as the systemd user service `yandexdisk-daemon.service`
   (every daemon option is passed on the command line, the command is test-run before the service is
   enabled, and if the service keeps failing it is switched off and sync starts the normal way): starts
@@ -116,8 +122,10 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
   each file test-read here too, with "make the daemon read it again", fix permission, exclude its folder.
 - **Daemon log** — the daemon's own core.log, live: every request to the server and the answer it got,
   refusals in red, filter by file name, only problems, follow and pause.
-- **Diagnostics** — checks the daemon, config, token, folder, exclusions, duplicate daemons, network,
-  inotify watch limit and free space, with a copyable fix for each problem.
+- **Diagnostics** — checks the daemon, config, token, folder, exclusions, duplicate daemons, refused
+  delta uploads, whether sync comes back after a reboot, network, inotify watch limit and free space,
+  with a copyable fix for each problem. "Save support report" writes checks, daemon status, recent logs
+  and settings into one text file, without passwords or keys.
 - **Commands and log** — buttons for every daemon command, a free command line, and a filterable log.
 
 Settings that belong to the daemon are written to its own `~/.config/yandex-disk/config.cfg`
@@ -134,16 +142,20 @@ yandexdisk status [--json]    daemon status
 yandexdisk start | stop | restart | sync
 yandexdisk publish PATH       share and print the public link
 yandexdisk unpublish PATH
+yandexdisk toggle             start sync when it is stopped, stop it when it runs
 yandexdisk repair             list files the server keeps refusing
-yandexdisk repair --all       repair all of them (or name the files; --no-restart keeps the daemon running)
-yandexdisk repair --one-by-one --all   repair the files one after another
+yandexdisk repair --all       upload all of them again (or name the files)
+yandexdisk repair --strategy fresh PATH   force one of the two ways: same | fresh
 yandexdisk repair --log PATH  what the daemon sent and got back for one file
-yandexdisk repair --restore   put back files parked by an interrupted repair
+yandexdisk repair --restore   put back files an interrupted repair left out of place
+yandexdisk filemanager add    right-click menu in Dolphin, Files, Nemo, Caja (status, remove)
+yandexdisk fm link PATH       what that menu runs: link | unlink | web | repair | exclude
 yandexdisk service install    run the daemon as a systemd user service (status, start, stop,
                               restart, disable, remove, logs, linger on|off)
 yandexdisk shortcuts create   desktop shortcuts: folder, app, service (or remove)
 yandexdisk login              sign in from the terminal
 yandexdisk doctor             diagnostics report
+yandexdisk doctor --report FILE   full support report (checks, status, logs, settings; no passwords)
 yandexdisk open | web         open the folder or the web disk
 yandexdisk settings [PAGE]    open a settings page in the running app
 yandexdisk quit [--stop]      quit the running tray app

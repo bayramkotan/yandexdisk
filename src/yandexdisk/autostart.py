@@ -35,8 +35,25 @@ def _desktop(hidden: bool) -> str:
         "StartupNotify=false",
         "X-GNOME-Autostart-enabled=true",
         "X-GNOME-Autostart-Delay=5",
-        "",
-    ])
+    ] + ([] if hidden else _actions()) + [""])
+
+
+# Launcher actions: they show up on a right-click of the app icon, and desktops that let you
+# bind a key to an application action (KDE: Shortcuts, Yandex Disk) list them there.
+DESKTOP_ACTIONS = [
+    ("SyncNow", "Sync now", "sync"),
+    ("Toggle", "Start or stop sync", "toggle"),
+    ("OpenFolder", "Open the Yandex Disk folder", "open"),
+    ("Stuck", "Show stuck files", "settings stuck"),
+    ("Web", "Open disk.yandex.com", "web"),
+]
+
+
+def _actions() -> list[str]:
+    lines = ["Actions=" + ";".join(k for k, _, _ in DESKTOP_ACTIONS) + ";"]
+    for key, name, cmd in DESKTOP_ACTIONS:
+        lines += ["", f"[Desktop Action {key}]", f"Name={name}", f"Exec={_exec()} {cmd}"]
+    return lines
 
 
 def _install_icon() -> None:

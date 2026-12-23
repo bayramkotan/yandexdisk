@@ -12,7 +12,7 @@ from . import __version__
 
 VERSION_FLAGS = {"-v", "-V", "--version", "--Version", "-version", "--VERSION", "version"}
 
-PAGES = ["overview", "activity", "stuck", "published", "general", "service", "daemonlog", "account", "folders", "exclusions", "network",
+PAGES = ["overview", "activity", "stuck", "storage", "published", "general", "service", "daemonlog", "account", "folders", "exclusions", "network",
          "notifications", "appearance", "diagnostics", "console", "about"]
 
 
@@ -82,8 +82,25 @@ def cmd_status(a) -> int:
     return 0 if st.state != "stopped" else 3
 
 
+def _service_runs_daemon() -> bool:
+    """True when the systemd user service owns the daemon; start/stop then go through systemd."""
+    try:
+        from . import service
+        if not service.available():
+            return False
+        st = service.state()
+        return bool(st.installed and st.enabled)
+    except Exception:
+        return False
+
+
 def cmd_simple(name: str):
     def run(a) -> int:
+        if name in ("start", "stop") and _service_runs_daemon():
+            from . import service
+            code, out = service.systemctl(name, service.UNIT)
+            print(out or f"Background service: {name} requested")
+            return code
         args = [name] + (_cfg_args() if name == "start" else [])
         code, _ = _daemon(args)
         return code
@@ -91,8 +108,20 @@ def cmd_simple(name: str):
 
 
 def cmd_restart(a) -> int:
+    if _service_runs_daemon():
+        from . import service
+        code, out = service.systemctl("restart", service.UNIT)
+        print(out or "Background service restarted")
+        return code
     _daemon(["stop"])
     return _daemon(["start", *_cfg_args()])[0]
+
+
+def cmd_toggle(a) -> int:
+    """Start sync when it is stopped, stop it when it runs. Handy for a keyboard shortcut."""
+    if _send("toggle:"):
+        return 0
+    return cmd_simple("stop" if _status_now().running else "start")(a)
 
 
 def cmd_publish(a) -> int:
@@ -130,6 +159,17 @@ def cmd_login(a) -> int:
 def cmd_doctor(a) -> int:
     from .diagnostics import FAIL, report, run_checks
     checks = run_checks(_settings())
+    if a.report is not None:
+        from . import support
+        text = support.build(_settings(), checks)
+        if a.report in ("", "-"):
+            print(text, end="")
+        else:
+            path = os.path.expanduser(a.report)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            print(f"Support report written to {path}")
+        return 0
     print(report(checks))
     return 1 if any(c.level == FAIL for c in checks) else 0
 
@@ -181,23 +221,31 @@ def _status_now():
     return parse_status(out, code)
 
 
+def _sync_dir(st) -> str:
+    from . import ydconfig
+    return st.path or os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
+
+
 def cmd_repair(a) -> int:
     import time
-    from . import repair, ydconfig
+    from . import heal, synclog
     if a.restore:
-        sessions = repair.load_sessions()
-        if not sessions:
-            print("No parked files.")
+        res = heal.recover()
+        if res["busy"]:
+            print("A repair is running right now (in the app or another terminal). Its files are not stranded.")
+            return 1
+        if not res["restored"] and not res["kept"]:
+            print("Nothing is out of place.")
             return 0
-        for s in sessions:
-            restored, renamed = repair.restore(s)
-            print(f"Put back {len(restored)} files from {s.root}" +
-                  (f" ({len(renamed)} with a '(restored …)' suffix)" if renamed else ""))
+        for rel in res["restored"]:
+            print(f"  back  {rel}")
+        for rel, where in res["kept"]:
+            print(f"  kept  {rel}  (a newer file has its name; the older copy is in {where})")
         return 0
     st = _status_now()
+    sync_dir = _sync_dir(st)
     if a.log:
-        sync_dir = st.path or os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
-        evs = repair.file_history(sync_dir, a.log)
+        evs = synclog.file_history(sync_dir, a.log)
         if not evs:
             print(f"The recent daemon log has nothing about {a.log}")
             return 1
@@ -205,20 +253,26 @@ def cmd_repair(a) -> int:
             t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.when)) if e.when else "?"
             print(f"{t}  {e.kind:7}  {e.text}")
         return 0
-    sync_dir = st.path or os.path.expanduser(ydconfig.load(os.path.expanduser(_settings()["config_path"])).dir)
-    stuck = repair.find_stuck(sync_dir, st.error_path, st.errors[-1] if st.errors else "")
-    if st.state == "idle" and not st.error_path:
+    log = synclog.SyncLog(sync_dir)
+    stuck = heal.find_stuck(sync_dir, st.error_path if st.state == "error" else "",
+                            st.errors[-1] if st.errors else "", log=log)
+    if st.state == "idle":
         stuck = []
-    targets = a.paths or ([sf.path for sf in stuck] if a.all else [])
+    targets = a.paths or ([sf.path for sf in stuck if sf.exists] if a.all else [])
     if not targets:
         if not stuck:
             print("No stuck files. Sync is " + st.title.lower() + ".")
+            verdict = log.delta_verdict()
+            if verdict:
+                print(verdict)
             return 0
-        print(f"{len(stuck)} stuck files:")
+        print(f"{len(stuck)} stuck file{'s' if len(stuck) != 1 else ''}:")
         for sf in stuck:
             mark = "*" if sf.current else " "
-            print(f" {mark} {sf.path}  [{sf.reason}{', HTTP ' + sf.http if sf.http else ''}]")
-        print("\nRe-upload them with:  yandexdisk repair --all")
+            how = "delta" if sf.delta else "full upload"
+            print(f" {mark} {sf.path}  [{sf.reason}{', HTTP ' + sf.http if sf.http else ''}, {how}, "
+                  f"refused {sf.attempts} times]")
+        print("\nUpload them again with:  yandexdisk repair --all")
         return 1
     if not st.running:
         print("Sync is stopped. Start it first: yandexdisk start")
@@ -229,32 +283,144 @@ def cmd_repair(a) -> int:
         time.sleep(2)
         _daemon(["start", *_cfg_args()], capture=True)
 
+    def nudge():
+        _daemon(["sync"], capture=True)
+
+    back = heal.recover()
+    if back["busy"]:
+        print("Another repair is running (in the app or another terminal). Wait for it to finish.")
+        return 1
     batches = [[t] for t in targets] if a.one_by_one else [targets]
     failed = 0
     for n, batch in enumerate(batches, 1):
         if len(batches) > 1:
             print(f"\n[{n}/{len(batches)}] {batch[0]}")
-        eng = repair.RepairEngine(sync_dir, batch, kick=None,
-                                  restart=restart, restart_when_stuck=a.restart)
-        shown = 0
+        try:
+            eng = heal.HealEngine(sync_dir, batch, log=log, nudge=nudge, restart=restart,
+                                  allow_restart=a.restart, strategy=a.strategy or "")
+        except heal.Busy as e:
+            print(e)
+            return 1
+        shown, last_status, status = 0, 0.0, None
         try:
             while True:
-                for line in eng.events[shown:]:
+                for _, line in eng.events[shown:]:
                     print(line, flush=True)
                 shown = len(eng.events)
-                if not eng.tick(_status_now()):
+                if time.time() - last_status > 3:
+                    status, last_status = _status_now(), time.time()
+                if not eng.tick(status):
                     break
-                time.sleep(3)
+                time.sleep(0.2)
         except KeyboardInterrupt:
             print("\nInterrupted, putting the files back")
             eng.cancel()
             return 130
-        for line in eng.events[shown:]:
+        for _, line in eng.events[shown:]:
             print(line)
-        for j in eng.jobs.values():
-            print(f"  {'ok  ' if j.step == 'done' else 'FAIL'}  {j.rel}  {j.detail}")
+        for j in eng.jobs:
+            ok = j.result in (heal.FIXED, heal.UNCONFIRMED)
+            print(f"  {'ok  ' if ok else 'FAIL' if j.result in (heal.REFUSED, heal.STILL, heal.TIMEOUT) else 'skip'}"
+                  f"  {j.rel}  {j.text}")
         failed += len(eng.failed)
     return 1 if failed else 0
+
+
+def _tell(title: str, text: str) -> None:
+    print(text)
+    import shutil
+    if shutil.which("notify-send") and not sys.stdout.isatty():
+        subprocess.run(["notify-send", "-a", "Yandex Disk", "-i", "yandexdisk", title, text], check=False)
+
+
+def _clip(text: str) -> bool:
+    import shutil
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode(), check=True, timeout=5)
+                return True
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return False
+
+
+def cmd_fm(a) -> int:
+    """Actions from the file manager's right-click menu."""
+    from . import filemanager as fm
+    paths = list(a.paths)
+    if a.stdin:
+        paths += [p for p in sys.stdin.read().split("\n") if p.strip()]
+    if not paths:
+        print("No file given.")
+        return 2
+    paths = [os.path.abspath(os.path.expanduser(p)) for p in paths]
+    if _send(fm.encode(a.action, paths)):
+        return 0
+    # the tray app is not running: do it here
+    st = _status_now()
+    sync_dir = _sync_dir(st)
+    inside = [p for p in paths if fm.rel_in(sync_dir, p) is not None]
+    if not inside:
+        _tell("Yandex Disk", f"Not inside the Yandex Disk folder ({sync_dir}).")
+        return 1
+    if a.action == "web":
+        return subprocess.call(["xdg-open", fm.web_url(sync_dir, inside[0])])
+    if a.action in ("link", "unlink"):
+        urls = []
+        for p in inside:
+            code, out = _daemon(["publish" if a.action == "link" else "unpublish", p], capture=True)
+            if code != 0:
+                _tell("Yandex Disk", (out.splitlines() or ["The daemon refused."])[-1])
+                return 1
+            if a.action == "link":
+                import re
+                m = re.search(r"https?://\S+", out)
+                if m:
+                    urls.append(m.group(0))
+        if a.action == "link":
+            text = "\n".join(urls)
+            copied = _clip(text)
+            _tell("Public link" + (" copied" if copied else ""), text)
+        else:
+            _tell("Yandex Disk", "Public link removed.")
+        return 0
+    if a.action == "repair":
+        rels = [fm.rel_in(sync_dir, p) for p in inside]
+        return main(["repair", *[r for r in rels if r]])
+    if a.action == "exclude":
+        from . import ydconfig
+        cfg = ydconfig.load(os.path.expanduser(_settings()["config_path"]))
+        added = []
+        for p in inside:
+            rel = fm.rel_in(sync_dir, p)
+            if rel and os.path.isdir(p) and rel not in cfg.exclude_dirs:
+                cfg.exclude_dirs.append(rel)
+                added.append(rel)
+        if not added:
+            _tell("Yandex Disk", "Only folders inside the Yandex Disk folder can be excluded.")
+            return 1
+        ydconfig.save(cfg)
+        _tell("Yandex Disk", "No longer synced: " + ", ".join(added) + ". Restart sync to apply: yandexdisk restart")
+        return 0
+    return 2
+
+
+def cmd_filemanager(a) -> int:
+    from . import filemanager as fm
+    targets = [a.manager] if a.manager else (fm.present() if a.action == "add" else list(fm.MANAGERS))
+    if a.action == "status":
+        for k, (name, _) in fm.MANAGERS.items():
+            found = "found" if k in fm.present() else "not installed"
+            print(f"{name:18} {found:14} menu {'added' if fm.installed(k) else 'not added'}")
+        return 0
+    if a.action == "add" and not targets:
+        print("No supported file manager found (Dolphin, Files, Nemo, Caja).")
+        return 1
+    for k in targets:
+        for p in (fm.install(k) if a.action == "add" else fm.remove(k)):
+            print(f"{'Added' if a.action == 'add' else 'Removed'} {p}")
+    return 0
 
 
 def cmd_service(a) -> int:
@@ -359,6 +525,7 @@ def build_parser() -> argparse.ArgumentParser:
                        ("sync", "ask the daemon to sync now")]:
         sub.add_parser(name, help=text).set_defaults(func=cmd_simple(name))
     sub.add_parser("restart", help="stop and start the daemon").set_defaults(func=cmd_restart)
+    sub.add_parser("toggle", help="start sync when it is stopped, stop it when it runs").set_defaults(func=cmd_toggle)
     p = sub.add_parser("publish", help="share a file or folder and print its public link")
     p.add_argument("path")
     p.add_argument("--overwrite", action="store_true", help="replace a file with the same name on Disk")
@@ -367,7 +534,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("path")
     p.set_defaults(func=cmd_unpublish)
     sub.add_parser("login", help="sign in to Yandex in this terminal").set_defaults(func=cmd_login)
-    sub.add_parser("doctor", help="run diagnostics and print a report").set_defaults(func=cmd_doctor)
+    p = sub.add_parser("doctor", help="run diagnostics and print a report")
+    p.add_argument("--report", nargs="?", const="", metavar="FILE",
+                   help="write a full support report (checks, status, logs, settings; no passwords) "
+                        "to FILE, or print it")
+    p.set_defaults(func=cmd_doctor)
     sub.add_parser("open", help="open the Yandex Disk folder").set_defaults(func=cmd_open)
     sub.add_parser("web", help="open Yandex Disk in the browser").set_defaults(func=cmd_web)
     p = sub.add_parser("settings", help="open the control center on a page")
@@ -381,6 +552,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_autostart)
     sub.add_parser("install-desktop", help="add Yandex Disk to the application menu").set_defaults(
         func=cmd_install_desktop)
+    p = sub.add_parser("fm", help="action from the file manager's right-click menu")
+    p.add_argument("action", choices=["link", "unlink", "web", "repair", "exclude"])
+    p.add_argument("paths", nargs="*")
+    p.add_argument("--stdin", action="store_true", help="read more paths from standard input, one per line")
+    p.set_defaults(func=cmd_fm)
+
+    p = sub.add_parser("filemanager", help="add or remove the right-click menu in the file manager")
+    p.add_argument("action", choices=["status", "add", "remove"], nargs="?", default="status")
+    p.add_argument("manager", nargs="?", choices=["dolphin", "nautilus", "nemo", "caja"])
+    p.set_defaults(func=cmd_filemanager)
+
     p = sub.add_parser("repair", help="list stuck files, or re-upload them from scratch")
     p.add_argument("paths", nargs="*", help="files to re-upload, relative to the Yandex Disk folder")
     p.add_argument("--all", action="store_true", help="re-upload every stuck file")
@@ -388,6 +570,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--restart", action="store_true",
                    help="restart the daemon when it sits in its two-minute retry delay (it re-indexes everything)")
     p.add_argument("--one-by-one", action="store_true", help="repair the files one after another")
+    p.add_argument("--strategy", choices=["same", "fresh"],
+                   help="same: move out and back under the same name; fresh: upload under a temporary "
+                        "name, then rename back. Default: what worked before")
     p.add_argument("--log", metavar="PATH", help="show what the daemon sent and got back for one file")
     p.set_defaults(func=cmd_repair)
     p = sub.add_parser("service", help="run the daemon as a systemd user service")

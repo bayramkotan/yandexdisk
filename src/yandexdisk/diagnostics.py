@@ -183,37 +183,74 @@ def run_checks(settings) -> list[Check]:
                             f"Another Yandex Disk tray app (PID {pid}) controls the same daemon. Both work, "
                             "but you will get two icons and two sets of notifications.",
                             fix=f"pkill -f {name}"))
-    if daemons:
-        from . import repair
-        st_path = st.error_path if binary else ""
-        stuck = repair.find_stuck(str(sync_dir), st_path, st.errors[-1] if binary and st.errors else "")
-        if stuck and (st.state != "idle" or st_path):
+    log = None
+    if sync_dir.is_dir():
+        from . import heal, synclog
+        log = synclog.SyncLog(str(sync_dir))
+    if daemons and log is not None:
+        st_path = st.error_path if binary and st.state == "error" else ""
+        stuck = heal.find_stuck(str(sync_dir), st_path, st.errors[-1] if binary and st.errors else "", log=log)
+        if stuck and st.state != "idle":
             checks.append(Check("stuck", f"{len(stuck)} file{'' if len(stuck) == 1 else 's'} can't upload", FAIL,
                                 "The server rejects their update: " + ", ".join(s.path for s in stuck[:4])
                                 + (f" and {len(stuck) - 4} more" if len(stuck) > 4 else ""),
                                 action="open_stuck"))
 
     # 7b. indexing and unreadable files
-    if sync_dir.is_dir():
-        from . import repair
-        stats = repair.index_stats(str(sync_dir), 1.0)
+    if log is not None:
+        left = heal.pending()
+        if left:
+            n = sum(len(items) for _, items in left)
+            checks.append(Check("parked", f"{n} file{'' if n == 1 else 's'} left out of place by an "
+                                          "interrupted repair", WARN,
+                                "They are safe and go back on their own when the app starts.",
+                                fix="yandexdisk repair --restore"))
+        verdict = log.delta_verdict()
+        if log.delta_fail:
+            checks.append(Check("delta", "The server refuses delta uploads", WARN if log.delta_ok else FAIL,
+                                verdict + " Automatic repair uploads such files again in full.",
+                                action="open_stuck"))
+        stats = log.index_stats(1.0)
         if stats["index"] > 6:
             why = []
             if stats["restarts"]:
                 why.append(f"the daemon was restarted {stats['restarts']} times")
-            unread = repair.find_unreadable(str(sync_dir), check=False)
+            unread = log.find_unreadable(check=False)
             if unread:
                 why.append(f"{len(unread)} files can't be read")
             checks.append(Check("index", f"The daemon indexed {stats['index']} times in the last hour", WARN,
                                 "Indexing walks the whole folder. " + ("Likely because " + " and ".join(why) + "."
                                                                        if why else "Something keeps changing files."),
                                 action="open_stuck"))
-        unread = repair.find_unreadable(str(sync_dir), check=False)
+        unread = log.find_unreadable(check=False)
         if unread:
             checks.append(Check("unread", f"The daemon can't read {len(unread)} files", WARN,
                                 "; ".join(f"{u.path} ({u.message})" for u in unread[:3])
                                 + (f" and {len(unread) - 3} more" if len(unread) > 3 else ""),
                                 action="open_stuck"))
+
+    # 7c. will sync come back after a reboot?
+    try:
+        from . import autostart, service
+        svc = service.state() if service.available() else None
+        by_service = bool(svc and svc.installed and svc.enabled)
+        by_app = autostart.is_enabled() and bool(settings["start_daemon_on_launch"])
+        by_other = any(active for _, active in service.frontend_autostarts())
+        if by_service:
+            how = "The background service starts it" + (", even before you log in." if svc.linger else " at login.")
+            checks.append(Check("boot", "Sync starts on its own after a reboot", OK, how))
+        elif by_app:
+            checks.append(Check("boot", "Sync starts on its own after a reboot", OK,
+                                "This app opens at login and starts the daemon."))
+        elif by_other:
+            checks.append(Check("boot", "Sync starts on its own after a reboot", OK,
+                                "Another Yandex Disk tray app opens at login."))
+        else:
+            checks.append(Check("boot", "Nothing starts sync after a reboot", WARN,
+                                "Neither the background service nor this app is set to start at login, so "
+                                "sync stays off until you open the app.", action="open_service"))
+    except Exception:
+        pass
 
     # 8. network
     try:

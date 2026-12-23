@@ -92,6 +92,11 @@ QPushButton#Primary:hover {{ background: {c['accent']}; border-color: {c['text']
 QPushButton#Danger {{ color: {c['err']}; }}
 QPushButton#Flat {{ background: transparent; border: none; color: {c['accent']}; padding: 4px 6px; }}
 QPushButton#Flat:hover {{ text-decoration: underline; }}
+QPushButton#Flat:disabled {{ color: {c['text']}; }}
+QPushButton#Tab {{ background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 6px 12px;
+                  color: {c['muted']}; }}
+QPushButton#Tab:hover {{ color: {c['text']}; }}
+QPushButton#Tab:checked {{ background: {c['sel']}; color: {c['text']}; font-weight: 600; }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
   background: {c['input']}; border: 1px solid {c['line']}; border-radius: 6px; padding: 5px 8px;

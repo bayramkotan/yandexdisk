@@ -10,7 +10,7 @@ from PySide6.QtCore import QObject
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QFileDialog, QMenu, QMenuBar, QMessageBox
 
-from .. import autostart, diagnostics, icons, repair, service, shortcuts
+from .. import autostart, diagnostics, heal, icons, service, shortcuts
 from .. import status as S
 
 
@@ -67,15 +67,13 @@ class ActionHub(QObject):
         c("restart", "Restart the daemon", "Sync", lambda: ctx.daemon.restart(), "restart", "Ctrl+Shift+R", "reload",
           enabled=lambda: ctx.daemon.status.running)
         c("-", "", "Sync", None)
-        c("fix_one", "Fix stuck files one by one", "Sync", lambda: self._fix_now(one_by_one=True), "upload", "",
-          "repair sequential each", enabled=lambda: bool(ctx.stuck) and not ctx.repairer.running)
-        c("fix", "Fix stuck files", "Sync", self._fix_now, "upload", "Ctrl+R", "repair re-upload server failure error",
-          enabled=lambda: bool(ctx.stuck) and not ctx.repairer.running)
-        c("stuck_page", "Show stuck files", "Sync", lambda: ctx.show_page("stuck"), "warn", "", "repair")
-        c("auto_repair", "Fix stuck files automatically", "Sync", lambda: self._flip("auto_repair"), "",
-          "", "repair automatic", checkable=True, checked=lambda: bool(ctx.settings["auto_repair"]))
-        c("restore_parked", "Put back parked files", "Sync", self._restore_parked, "restart", "", "repair restore",
-          enabled=lambda: bool(repair.load_sessions()) and not ctx.repairer.running)
+        c("fix", "Repair stuck files", "Sync", self._fix_now, "upload", "Ctrl+R",
+          "fix re-upload server failure error delta", enabled=lambda: bool(ctx.stuck) and not ctx.healer.running)
+        c("stuck_page", "Show stuck files", "Sync", lambda: ctx.show_page("stuck"), "warn", "", "repair fix")
+        c("auto_repair", "Repair stuck files automatically", "Sync", lambda: self._flip("auto_repair"), "",
+          "", "fix automatic", checkable=True, checked=lambda: bool(ctx.settings["auto_repair"]))
+        c("restore_parked", "Put back files left out by a repair", "Sync", self._restore_parked, "restart", "",
+          "repair restore parked recover", enabled=lambda: bool(heal.pending()) and not ctx.healer.running)
         c("-", "", "Sync", None)
         c("activity", "Show activity", "Sync", lambda: ctx.show_page("activity"), "activity", "Ctrl+H", "history recent")
         c("exclusions", "Exclude folders…", "Sync", lambda: ctx.show_page("exclusions"), "exclude", "", "ignore skip")
@@ -209,7 +207,7 @@ class ActionHub(QObject):
         t.setText("Stop sync" if running else "Start sync")
         t.setIcon(icons.icon("stop" if running else "play", ctx.colors["muted"], 18))
         n = len(ctx.stuck)
-        self.get("fix").setText(f"Fix stuck files ({n})" if n else "Fix stuck files")
+        self.get("fix").setText(f"Repair stuck files ({n})" if n else "Repair stuck files")
 
     def get(self, key: str) -> QAction:
         for cmd in self.cmds:
@@ -236,26 +234,24 @@ class ActionHub(QObject):
         if p:
             self.ctx.publish_path(p)
 
-    def _fix_now(self, one_by_one: bool = False):
+    def _fix_now(self):
         ctx = self.ctx
         ctx.refresh_stuck(force=True)
         paths = [s.path for s in ctx.stuck if s.exists]
         ctx.show_page("stuck")
         if not paths:
-            QMessageBox.information(self.win, "Fix stuck files", "No stuck files on this computer right now.")
+            QMessageBox.information(self.win, "Repair stuck files", "No stuck files on this computer right now.")
             return
-        err = ctx.repairer.start(paths, one_by_one=one_by_one)
+        err = ctx.healer.start(paths)
         if err:
-            QMessageBox.warning(self.win, "Fix stuck files", err)
+            QMessageBox.warning(self.win, "Repair stuck files", err)
 
     def _restore_parked(self):
-        n = 0
-        for s in repair.load_sessions():
-            restored, _ = repair.restore(s)
-            n += len(restored)
-        self.ctx.log("info", f"Put back {n} parked files")
-        self.ctx.stuckChanged.emit(self.ctx.stuck)
-        QMessageBox.information(self.win, "Parked files", f"Put back {n} files.")
+        res = self.ctx.recover_parked(tell=False)
+        n = len(res["restored"]) + len(res["kept"])
+        self.ctx.refresh_stuck(force=True)
+        QMessageBox.information(self.win, "Repair", f"Put back {n} file{'s' if n != 1 else ''}."
+                                if n else "Nothing is out of place.")
 
     def _svc_toggle(self):
         on = not (self.ctx.service_state.installed and self.ctx.service_state.enabled)
@@ -269,13 +265,13 @@ class ActionHub(QObject):
         if not ok:
             QMessageBox.warning(self.win, "Start at boot",
                                 f"{out}\n\nRun this once in a terminal:\n{service.LINGER_FIX}")
-        self.ctx.refresh_service()
+        self.ctx.refresh_service(wait=True)
         self.update_states()
 
     def _svc_ctl(self, verb: str):
         code, out = service.systemctl(verb, service.UNIT)
         self.ctx.log("info" if code == 0 else "error", f"systemctl --user {verb} {service.UNIT}: {out or 'ok'}")
-        self.ctx.refresh_service()
+        self.ctx.refresh_service(wait=True)
         self.ctx.daemon.refresh()
 
     def _take_over(self):

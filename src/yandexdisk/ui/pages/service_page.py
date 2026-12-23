@@ -90,7 +90,7 @@ class ServicePage(Page):
     # ---------------------------------------------------------------- state
     def on_show(self):
         ctx = self.ctx
-        ctx.refresh_service() if self.isVisible() else None
+        ctx.refresh_service(wait=True) if self.isVisible() else None
         st = ctx.service_state
         if not st.available:
             self.dot.set_state("stopped")
@@ -180,13 +180,13 @@ class ServicePage(Page):
         self.linger_fix.setVisible(not ok and on)
         if not ok and not on:
             QMessageBox.warning(self, "Background service", out)
-        self.ctx.refresh_service()
+        self.ctx.refresh_service(wait=True)
         self.on_show()
 
     def _ctl(self, verb: str):
         code, out = service.systemctl(verb, service.UNIT)
         self.ctx.log("info" if code == 0 else "error", f"systemctl --user {verb} {service.UNIT}: {out or 'ok'}")
-        self.ctx.refresh_service()
+        self.ctx.refresh_service(wait=True)
         self.ctx.daemon.refresh()
         self.on_show()
 
