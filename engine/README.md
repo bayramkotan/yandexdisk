@@ -17,6 +17,9 @@ neither the `yandex-disk` daemon nor a desktop, and nothing but Python 3.10 or n
 | Arch, CachyOS, Manjaro | `wget https://github.com/bayramkotan/yandexdisk/releases/latest/download/yandexdisk-engine.pkg.tar.zst && sudo pacman -U yandexdisk-engine.pkg.tar.zst` |
 | Any other with Python 3.10 or newer | `pip install yandexdisk-engine` |
 
+Signed repositories, so that updates come with the rest of the system:
+<https://bayramkotan.github.io/yandexdisk/>
+
 The packages are plain Python and fit every processor. They come with a systemd user service.
 
 ## Use
@@ -34,6 +37,18 @@ yandexdisk-engine status
 `cloud_api:disk.info`, `cloud_api:disk.read` and `cloud_api:disk.write`, then enter its client ID and secret.
 The token is kept in `~/.config/yandexdisk-engine/token.json`, readable only by you.
 
+**The whole disk.** `/` is all of Yandex Disk:
+
+```bash
+yandexdisk-engine setup ~/YandexDisk /
+yandexdisk-engine exclude add Books Photos/Raw         # left alone on both sides
+yandexdisk-engine preview                              # what the first sync would do; changes nothing
+```
+
+The folder of Yandex's own daemon can be used too, but only together with its own place on Yandex Disk and only while
+the daemon is off. The folders that the daemon leaves out are taken over. When a file differs on both sides at that
+first sync, the version that was changed last is used and the other one goes to the local trash.
+
 ## What it does with your files
 
 - Changed files are always sent whole. Every upload and download is checked against its md5.
@@ -46,20 +61,26 @@ The token is kept in `~/.config/yandexdisk-engine/token.json`, readable only by 
   `confirm-deletes` or `keep-files`.
 - An unmounted drive, a missing remote folder, an unreadable folder or an incomplete listing is never taken for
   a deletion.
-- It refuses folders that overlap with the one Yandex's daemon syncs, your whole home folder, and the root of
-  Yandex Disk.
+- It never works next to Yandex's daemon on the same files: when the daemon starts, the engine stops touching
+  anything and says so. It refuses your whole home folder.
+- When the downloads would not fit on the drive, nothing is downloaded.
 
 ## Good to know
 
-- Changes here are noticed within seconds. Changes on Yandex Disk are looked for every 30 seconds.
+- Changes here are noticed within seconds. Changes on Yandex Disk are looked for every 30 seconds
+  with one small request; the folders are listed only when something changed, and at least every 10 minutes.
 - Yandex's API is known to take archives, databases and videos much more slowly than other files.
+- `config proxy http://user:password@host:port` sends everything through a proxy (`auto`: the system's, `no`: none).
 - Links and special files are not synced.
 
 ## Commands
 
 ```
+--account NAME …          another account, with everything of its own
 login, logout             sign in, remove the token
 setup LOCAL [REMOTE]      choose the two folders
+preview [--json]          what the next sync would do, without doing it
+exclude [add|remove PATH…]  folders left out; exclude import takes the list of Yandex's daemon
 sync                      sync once
 run, start, stop          keep syncing here, in the background, stop
 service enable|disable    start at every login (systemd user service)

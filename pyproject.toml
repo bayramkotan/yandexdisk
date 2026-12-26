@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yandexdisk"
-version = "0.1.4"
+version = "0.1.5"
 description = "System tray control center for the Yandex Disk console client on Linux"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Bayram Kotan" }]
 requires-python = ">=3.10"
-dependencies = ["PySide6-Essentials>=6.6"]
+dependencies = ["PySide6-Essentials>=6.6", "jeepney>=0.8; sys_platform == 'linux'"]
 keywords = ["yandex", "yandex-disk", "cloud", "sync", "tray", "linux", "pyside6"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -24,7 +24,7 @@ classifiers = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
-engine = ["yandexdisk-engine>=0.1.4"]
+engine = ["yandexdisk-engine>=0.1.5"]
 
 [project.urls]
 Homepage = "https://github.com/bayramkotan/yandexdisk"
@@ -36,6 +36,9 @@ yd = "yandexdisk.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+yandexdisk = ["locale/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

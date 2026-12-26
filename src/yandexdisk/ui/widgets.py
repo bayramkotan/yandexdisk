@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScroll
 from .. import icons
 from .. import status as S
 from ..status import format_size
+from ..i18n import t
 
 
 def label(text: str = "", obj: str = "", wrap: bool = False, select: bool = False) -> QLabel:
@@ -176,7 +177,7 @@ class StateRing(QWidget):
         title = self.st.title
         if self.st.state == S.BUSY and self.st.progress_pct is not None:
             title = f"{self.st.progress_pct:.0f}%"
-        p.drawText(QRectF(r.x(), r.center().y() - 30, r.width(), 30), Qt.AlignHCenter | Qt.AlignBottom, title)
+        p.drawText(QRectF(r.x(), r.center().y() - 30, r.width(), 30), Qt.AlignHCenter | Qt.AlignBottom, t(title))
         f.setPointSizeF(9.5)
         f.setWeight(QFont.Normal)
         p.setFont(f)
@@ -187,7 +188,7 @@ class StateRing(QWidget):
             sub = f"{format_size(self.st.used)} of {format_size(self.st.total)}"
         else:
             sub = "Storage unknown"
-        p.drawText(QRectF(r.x(), r.center().y() + 4, r.width(), 22), Qt.AlignHCenter | Qt.AlignTop, sub)
+        p.drawText(QRectF(r.x(), r.center().y() + 4, r.width(), 22), Qt.AlignHCenter | Qt.AlignTop, t(sub))
         p.end()
 
 

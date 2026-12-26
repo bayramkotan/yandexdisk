@@ -48,3 +48,22 @@ def test_an_old_token_is_renewed(fake, monkeypatch):
     assert api.Client(pause=0.01).meta("/")["type"] == "dir"
     assert auth._path().stat().st_mode & 0o777 == 0o600
     assert store.read_json(auth._path(), {})["refresh_token"] == "r2"
+
+
+def test_preview_and_exclude(pair, fake):
+    pair.write("a.txt", "1")
+    fake.put("/t/Big/b.bin", "22")
+    code, out = cli("preview")
+    assert code == 0 and "upload: 1" in out and "download: 1" in out and "/t/a.txt" not in fake.tree
+    code, out = cli("exclude", "add", "/Big/")
+    assert code == 0 and "Big" in out
+    assert cli("sync")[0] == 0 and pair.files() == {"a.txt": "1"}
+    assert cli("exclude", "remove", "Big")[0] == 0 and cli("sync")[0] == 0
+    assert set(pair.files()) == {"a.txt", "Big/b.bin"}
+
+
+def test_another_account(pair):
+    assert "/t on Yandex Disk" in cli("status")[1]
+    code, out = cli("--account", "work", "status")
+    assert code == 0 and "/t on Yandex Disk" not in out
+    assert cli("--account", "../x", "status")[0] == 1

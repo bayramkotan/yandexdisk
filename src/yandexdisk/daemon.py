@@ -14,7 +14,8 @@ from . import status as S
 from .status import DaemonStatus, parse_status
 
 URL_RE = re.compile(r"https?://\S+")
-SERVICE_UNIT = "yandexdisk-daemon.service"
+from .service import UNIT as SERVICE_UNIT  # noqa: E402
+from .settings import PROFILE  # noqa: E402
 
 Callback = Callable[[int, str], None]
 
@@ -48,6 +49,7 @@ class Daemon(QObject):
         self._pending_state: str | None = None
         self._pending_since = 0.0
         self.use_service = lambda: False      # set by the app: True when systemd runs the daemon
+        self.engine = None                    # set by the app: EngineDriver, asked when the daemon is out of use
         self.stop_asked_at = 0.0              # when this app last asked the daemon to stop
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
@@ -62,6 +64,21 @@ class Daemon(QObject):
         if cfg and Path(cfg).expanduser().is_file():
             return ["-c", str(Path(cfg).expanduser())]
         return []
+
+    @property
+    def by_engine(self) -> bool:
+        """The app's own engine does the work of the daemon."""
+        return self.engine is not None and self.engine.active()
+
+    def _told(self, name: str, cb):
+        """Report an engine command the way a daemon command is reported."""
+        def done(code, out, *more):
+            self.logged.emit("info" if code == 0 else "error", f"yandexdisk-engine: {name}: {out}")
+            self.commandFinished.emit(name, code, out)
+            if cb:
+                cb(code, out, *more)
+            QTimer.singleShot(500, self.refresh)
+        return done
 
     def _env(self) -> QProcessEnvironment:
         env = QProcessEnvironment.systemEnvironment()
@@ -79,6 +96,8 @@ class Daemon(QObject):
                 cb(127, "yandex-disk is not installed or not on PATH.")
             self.commandFinished.emit(name, 127, "yandex-disk is not installed or not on PATH.")
             return None
+        if PROFILE and program is None and "-c" not in args and args[:1] != ["--version"]:
+            args = [*args, *self._config_args()]      # an account of its own has a daemon of its own
         proc = QProcess(self)
         proc.setProcessEnvironment(self._env())
         proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -134,6 +153,10 @@ class Daemon(QObject):
     def refresh(self) -> None:
         if self._status_proc is not None:
             return
+        if self.by_engine:
+            self._pending_state = None
+            self._set_status(self.engine.status())
+            return
         binary = self.binary
         if not binary:
             self._set_status(DaemonStatus(state=S.MISSING))
@@ -174,6 +197,9 @@ class Daemon(QObject):
 
     # --------------------------------------------------------------- commands
     def start(self, cb: Callback | None = None) -> None:
+        if self.by_engine:
+            self.engine.start(self._told("start", cb))
+            return
         self._pending_state = S.STARTING
         self._pending_since = time.time()
         self._set_status(DaemonStatus(state=S.STARTING, path=self.status.path,
@@ -194,6 +220,10 @@ class Daemon(QObject):
 
     def stop(self, cb: Callback | None = None) -> None:
         self.stop_asked_at = time.time()
+        if self.by_engine:
+            self.engine.stop(self._told("stop", cb))
+            return
+
         def done(code, out):
             QTimer.singleShot(300, self.refresh)
             if cb:
@@ -204,7 +234,7 @@ class Daemon(QObject):
             self._spawn(["stop"], done, "stop")
 
     def restart(self, cb: Callback | None = None) -> None:
-        if self.use_service():
+        if self.use_service() and not self.by_engine:
             self._pending_state = S.STARTING
             self._pending_since = time.time()
 
@@ -219,6 +249,9 @@ class Daemon(QObject):
         self.stop(after_stop)
 
     def sync(self, cb: Callback | None = None) -> None:
+        if self.by_engine:
+            self.engine.sync(self._told("sync", cb))
+            return
         def done(code, out):
             QTimer.singleShot(300, self.refresh)
             if cb:
@@ -227,6 +260,9 @@ class Daemon(QObject):
 
     def publish(self, path: str, cb: Callable[[int, str, str], None] | None = None,
                 overwrite: bool = False) -> None:
+        if self.by_engine:
+            self.engine.publish(path, self._told("publish", cb))
+            return
         args = ["publish"] + (["--overwrite"] if overwrite else []) + [path]
 
         def done(code, out):
@@ -237,6 +273,9 @@ class Daemon(QObject):
         self._spawn(args, done, "publish")
 
     def unpublish(self, path: str, cb: Callback | None = None) -> None:
+        if self.by_engine:
+            self.engine.unpublish(path, self._told("unpublish", cb))
+            return
         self._spawn(["unpublish", path], cb, "unpublish")
 
     def run_raw(self, args: list[str], cb: Callback | None = None) -> None:

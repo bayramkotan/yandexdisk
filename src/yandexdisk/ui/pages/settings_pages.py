@@ -10,9 +10,10 @@ from PySide6.QtWidgets import (QVBoxLayout, QButtonGroup, QCheckBox, QComboBox, 
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QRadioButton,
                                QSpinBox, QWidget)
 
-from ... import autostart, icons, service, shortcuts, yandex_api, ydconfig
+from ... import autostart, i18n, icons, profiles, service, shortcuts, yandex_api, ydconfig
 from ...daemon import find_binary
 from ...status import format_size
+from ...i18n import t
 from ..widgets import Page, button, label, row
 
 
@@ -55,8 +56,10 @@ class ConfigPage(Page):
 
     def _apply(self):
         cfg = self.ctx.load_ydconfig()
+        was = list(cfg.exclude_dirs)
         self.store(cfg)
         self.ctx.save_ydconfig(cfg)
+        self.ctx.push_to_engine(cfg, was)
         self.applied.setText(f"Saved to {cfg.path} at {time.strftime('%H:%M')}")
 
     def load(self):  # override
@@ -124,13 +127,19 @@ class GeneralPage(Page):
             self.fm[key] = cb
             s.addWidget(cb)
         if not self.fm:
-            s.addWidget(label("No supported file manager found (Dolphin, Files, Nemo, Caja).", "Muted"))
+            s.addWidget(label("No supported file manager found (Dolphin, Files, Nemo, Caja, Thunar).", "Muted"))
 
         s = self.section("Keyboard shortcuts",
-                         "Inside this window every command has a shortcut; see the menus. For a shortcut that "
-                         "works everywhere, bind one of these commands in your desktop's keyboard settings. "
-                         "On KDE the same actions are listed under Shortcuts, Yandex Disk, once the app is in "
-                         "the application menu.")
+                         "Inside this window every command has a shortcut; see the menus. Shortcuts that work "
+                         "everywhere are set up with your desktop: it asks which keys to use.")
+        self.cb_keys = _check(ctx, "global_shortcuts", "Use keyboard shortcuts in every program")
+        s.addWidget(self.cb_keys)
+        self.keys_text = label("", "Muted", wrap=True, select=True)
+        s.addWidget(self.keys_text)
+        ctx.shortcuts.state.connect(lambda _ok, text: self.keys_text.setText(text))
+        ctx.settingChanged.connect(lambda k, v: k == "global_shortcuts" and not v and self.keys_text.setText(""))
+        s.addWidget(label("If your desktop does not offer this, bind one of these commands in its keyboard "
+                          "settings:", "Muted", wrap=True))
         for cmd, what in [("yandexdisk sync", "Sync now"), ("yandexdisk toggle", "Start or stop sync"),
                           ("yandexdisk open", "Open the Yandex Disk folder"),
                           ("yandexdisk settings stuck", "Show stuck files")]:
@@ -275,6 +284,20 @@ class AccountPage(Page):
     def build(self):
         ctx = self.ctx
         from ..profile import ProfileCard
+        s = self.section("Accounts on this computer",
+                         "Every account has its own folder, sign-in and settings. All of them keep syncing; the tray "
+                         "and this window show one at a time.")
+        self.accounts = QListWidget()
+        self.accounts.setMaximumHeight(110)
+        s.addWidget(self.accounts)
+        b_use = button("Show this account", "check", "Primary")
+        b_use.clicked.connect(self._use_account)
+        b_add = button("Add an account", "plus")
+        b_add.clicked.connect(lambda: (ctx.add_account(), self._fill_accounts()))
+        b_del = button("Remove", "minus")
+        b_del.clicked.connect(self._remove_account)
+        s.addLayout(row(b_use, b_add, b_del))
+
         s = self.section("Yandex profile",
                          "Your photo, name, e-mail and plan. This is a separate, read-only connection; the "
                          "sync sign-in below only gives the daemon its own encrypted token, which no other "
@@ -345,6 +368,32 @@ class AccountPage(Page):
         ctx.accountChanged.connect(self.on_show)
         self.on_show()
 
+    def _fill_accounts(self):
+        self.accounts.clear()
+        for name in profiles.names():
+            folder = ydconfig.load(profiles.daemon_config(name)).dir
+            it = QListWidgetItem(icons.icon("check" if name == self.ctx.account else "account", "#8D95A3"),
+                                 f"{t(profiles.title(name))}    {folder}")
+            it.setData(Qt.UserRole, name)
+            self.accounts.addItem(it)
+            if name == self.ctx.account:
+                self.accounts.setCurrentItem(it)
+
+    def _use_account(self):
+        it = self.accounts.currentItem()
+        if it is not None and it.data(Qt.UserRole) != self.ctx.account:
+            self.ctx.switch_account(it.data(Qt.UserRole))
+
+    def _remove_account(self):
+        it = self.accounts.currentItem()
+        name = it.data(Qt.UserRole) if it is not None else ""
+        if not name or name == self.ctx.account:
+            QMessageBox.information(self, "Remove the account", "The first account and the one that is shown cannot be "
+                                    "removed. Show another account first.")
+            return
+        self.ctx.remove_account(name)
+        self._fill_accounts()
+
     def _status(self, st):
         for k, w in self.st.items():
             w.setText(format_size(getattr(st, k)))
@@ -379,6 +428,7 @@ class AccountPage(Page):
 
     def on_show(self):
         self._profile_buttons()
+        self._fill_accounts()
         if not self.card.data:
             self.card.load()
         cfg = self.ctx.load_ydconfig()
@@ -491,7 +541,8 @@ class FoldersPage(ConfigPage):
 class ExclusionsPage(ConfigPage):
     key = "exclusions"
     title = "Excluded folders"
-    lead = "Folders listed here are never synced in either direction. Paths are relative to your Yandex Disk folder."
+    lead = ("Folders listed here are never synced in either direction, neither by Yandex's daemon nor by the app's own "
+            "engine. Paths are relative to your Yandex Disk folder.")
     icon_name = "exclude"
 
     def build(self):
@@ -561,7 +612,7 @@ class ExclusionsPage(ConfigPage):
 class NetworkPage(ConfigPage):
     key = "network"
     title = "Network"
-    lead = "How the daemon reaches Yandex servers."
+    lead = "How sync reaches the servers of Yandex. It applies to Yandex's daemon and to the app's own engine."
     icon_name = "network"
 
     def build(self):
@@ -591,6 +642,8 @@ class NetworkPage(ConfigPage):
         f.addRow("User name", self.login)
         f.addRow("Password", self.password)
         s.addWidget(self.manual)
+        s.addWidget(label("The app's own engine can use proxies of the types http and https. With a SOCKS proxy "
+                          "set here it does not start.", "Faint", wrap=True))
         s.addWidget(label("The proxy password is stored in config.cfg as plain text, like the daemon expects.",
                           "Faint", wrap=True))
 
@@ -667,6 +720,18 @@ class AppearancePage(Page):
 
     def build(self):
         ctx = self.ctx
+        s = self.section("Language", "The log, the reports and the command line stay in English.")
+        self.lang = QComboBox()
+        self.lang.addItem("Follow the system", "system")
+        for code, name in i18n.available().items():
+            self.lang.addItem(name, code)
+        self.lang.setCurrentIndex(max(0, self.lang.findData(ctx.settings["language"])))
+        self.lang.currentIndexChanged.connect(self._language)
+        self.b_restart = button("Restart now", "restart", "Primary")
+        self.b_restart.clicked.connect(lambda: ctx.relaunch("--page", "appearance"))
+        self.b_restart.hide()
+        s.addLayout(row(self.lang, self.b_restart))
+
         s = self.section("Window theme")
         self.theme = QButtonGroup(self)
         for i, (k, t) in enumerate([("system", "Follow the system"), ("light", "Light"), ("dark", "Dark")]):
@@ -690,3 +755,7 @@ class AppearancePage(Page):
             s.addWidget(rb)
         self.tray.buttonClicked.connect(lambda b: ctx.set_tray_style(b.property("k")))
         s.addWidget(_check(ctx, "show_percent_in_tooltip", "Show sync progress in the tray tooltip"))
+
+    def _language(self):
+        self.ctx.settings.set("language", self.lang.currentData())
+        self.b_restart.show()                     # texts get their language when a window is made

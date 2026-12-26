@@ -15,12 +15,12 @@ from dataclasses import dataclass, field
 from .store import Entry
 
 MKDIR_REMOTE, MKDIR_LOCAL = "mkdir-remote", "mkdir-local"
-UPLOAD, DOWNLOAD, CONFLICT = "upload", "download", "conflict"
+UPLOAD, DOWNLOAD, CONFLICT, REPLACE = "upload", "download", "conflict", "replace"
 MOVE_REMOTE, MOVE_LOCAL = "move-remote", "move-local"
 DELETE_REMOTE, DELETE_LOCAL = "delete-remote", "delete-local"
 RMDIR_REMOTE, RMDIR_LOCAL = "rmdir-remote", "rmdir-local"
 
-ORDER = [MKDIR_REMOTE, MKDIR_LOCAL, MOVE_REMOTE, MOVE_LOCAL, CONFLICT, DOWNLOAD, UPLOAD, DELETE_REMOTE,
+ORDER = [MKDIR_REMOTE, MKDIR_LOCAL, MOVE_REMOTE, MOVE_LOCAL, CONFLICT, REPLACE, DOWNLOAD, UPLOAD, DELETE_REMOTE,
          DELETE_LOCAL, RMDIR_REMOTE, RMDIR_LOCAL]
 
 
@@ -56,8 +56,11 @@ def _under(path: str, roots: set[str]) -> bool:
 
 
 def make(local: dict[str, Entry], remote: dict[str, Entry], base: dict[str, Entry],
-         skip: set[str] = frozenset()) -> Plan:
-    """`skip`: paths that could not be read on one side. They and everything below them are left alone."""
+         skip: set[str] = frozenset(), hidden: set[str] = frozenset(), newest: bool = False) -> Plan:
+    """`skip`: paths that could not be read on one side. They and everything below them are left alone.
+    `hidden`: things that are not synced; the folders they are in must not disappear.
+    `newest`: a file that differs at the very first sync is taken from the side that changed it last
+    (the other version goes to the local trash) instead of keeping both next to each other."""
     out = Plan()
     clashes = {p for p in local.keys() & remote.keys() if local[p].kind != remote[p].kind}
     out.clashes = sorted(clashes)
@@ -94,6 +97,8 @@ def make(local: dict[str, Entry], remote: dict[str, Entry], base: dict[str, Entr
             here = was is None or loc.md5 != was.md5
             there = was is None or rem.md5 != was.md5
             do = CONFLICT if here and there else UPLOAD if here else DOWNLOAD
+            if do == CONFLICT and was is None and newest and loc.mtime and rem.mtime:
+                do = REPLACE if loc.mtime > rem.mtime else DOWNLOAD
         elif loc:
             do = DELETE_LOCAL if was and loc.md5 == was.md5 else UPLOAD
         else:
@@ -107,7 +112,7 @@ def make(local: dict[str, Entry], remote: dict[str, Entry], base: dict[str, Entr
     alive: set[str] = set()
     going = {a.path for a in acts.values() if a.do in (DELETE_REMOTE, DELETE_LOCAL)}
     going |= {a.src for a in acts.values() if a.src} | set(dirs_gone)
-    for p in (local.keys() | remote.keys()) - going:
+    for p in ((local.keys() | remote.keys()) - going) | set(hidden):
         while "/" in p:
             p = p.rsplit("/", 1)[0]
             alive.add(p)

@@ -1,4 +1,4 @@
-"""Right-click actions in the file manager: Dolphin, Nautilus (Files), Nemo and Caja.
+"""Right-click actions in the file manager: Dolphin, Nautilus (Files), Nemo, Caja and Thunar.
 
 Every entry runs `yandexdisk fm <action> <paths…>`. When the tray app is running the
 command hands the job to it; otherwise it does the job itself.
@@ -10,6 +10,7 @@ import shlex
 import shutil
 import sys
 import urllib.parse
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
@@ -30,16 +31,22 @@ DOLPHIN_KF5 = DATA_HOME / "kservices5" / "ServiceMenus" / "yandexdisk.desktop"
 NAUTILUS_DIR = DATA_HOME / "nautilus" / "scripts" / "Yandex Disk"
 CAJA_DIR = CONFIG_HOME / "caja" / "scripts" / "Yandex Disk"
 NEMO_DIR = DATA_HOME / "nemo" / "actions"
+THUNAR = CONFIG_HOME / "Thunar" / "uca.xml"          # one file for every custom action, other people's too
+THUNAR_SYSTEM = Path("/etc/xdg/Thunar/uca.xml")
 
 MANAGERS = {
     "dolphin": ("Dolphin (KDE)", ("dolphin",)),
     "nautilus": ("Files (GNOME)", ("nautilus",)),
     "nemo": ("Nemo (Cinnamon)", ("nemo",)),
     "caja": ("Caja (MATE)", ("caja",)),
+    "thunar": ("Thunar (XFCE)", ("thunar",)),
 }
 
 
 def _exec() -> str:
+    from .profiles import appimage
+    if appimage():
+        return appimage()
     exe = shutil.which("yandexdisk")
     return exe if exe else f"{sys.executable} -m yandexdisk"
 
@@ -71,6 +78,54 @@ def nemo_text(key: str, text: str, icon: str, kind: str) -> str:
                       f"Icon-Name={icon}", "Selection=notnone", f"Extensions={ext}", "Quote=double", ""])
 
 
+def _thunar_tree(create: bool = False) -> ET.ElementTree | None:
+    """Thunar reads the user's file instead of the system's, so a new one starts as a copy of that."""
+    for p in (THUNAR, *([THUNAR_SYSTEM] if create else [])):
+        if p.is_file():
+            return ET.parse(p, ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+    return ET.ElementTree(ET.Element("actions")) if create else None
+
+
+def _ours(action: ET.Element) -> bool:
+    return (action.findtext("unique-id") or "").startswith("yandexdisk-")
+
+
+def _thunar_save(tree: ET.ElementTree) -> None:
+    if THUNAR.is_file():
+        shutil.copy2(THUNAR, THUNAR.with_suffix(".xml.before-yandexdisk"))
+    THUNAR.parent.mkdir(parents=True, exist_ok=True)
+    tmp = THUNAR.with_suffix(".xml.tmp")
+    tree.write(tmp, encoding="UTF-8", xml_declaration=True)
+    os.replace(tmp, THUNAR)
+
+
+def _thunar_install() -> None:
+    tree = _thunar_tree(create=True)
+    root = tree.getroot()
+    for a in [a for a in root.findall("action") if _ours(a)]:
+        root.remove(a)
+    for key, text, icon, kind in ACTIONS:
+        a = ET.SubElement(root, "action")
+        for tag, value in (("icon", icon), ("name", text), ("submenu", "Yandex Disk"),
+                           ("unique-id", f"yandexdisk-{key}"), ("command", f"{_exec()} fm {key} %F"),
+                           ("description", f"Yandex Disk: {text}"), ("patterns", "*")):
+            ET.SubElement(a, tag).text = value
+        if kind != "file":
+            ET.SubElement(a, "directories")
+        if kind != "dir":
+            for tag in ("audio-files", "image-files", "other-files", "text-files", "video-files"):
+                ET.SubElement(a, tag)
+    _thunar_save(tree)
+
+
+def _thunar_installed() -> bool:
+    try:
+        tree = _thunar_tree()
+    except ET.ParseError:
+        return False
+    return tree is not None and any(_ours(a) for a in tree.getroot().findall("action"))
+
+
 def _write(path: Path, text: str, executable: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -98,6 +153,12 @@ def install(manager: str) -> list[Path]:
             p = NEMO_DIR / f"yandexdisk-{key}.nemo_action"
             _write(p, nemo_text(key, text, icon, kind), executable=False)
             made.append(p)
+    elif manager == "thunar":
+        try:
+            _thunar_install()
+        except ET.ParseError as e:                # leave a file alone that Thunar itself cannot read
+            raise OSError(f"{THUNAR} is damaged: {e}") from e
+        made.append(THUNAR)
     else:
         raise ValueError(manager)
     return made
@@ -116,10 +177,20 @@ def _paths(manager: str) -> list[Path]:
 
 
 def installed(manager: str) -> bool:
+    if manager == "thunar":
+        return _thunar_installed()
     return any(p.exists() for p in _paths(manager))
 
 
 def remove(manager: str) -> list[Path]:
+    if manager == "thunar":
+        if not _thunar_installed():
+            return []
+        tree = _thunar_tree()
+        for a in [a for a in tree.getroot().findall("action") if _ours(a)]:
+            tree.getroot().remove(a)
+        _thunar_save(tree)
+        return [THUNAR]
     gone = []
     for p in _paths(manager):
         if p.exists():

@@ -38,9 +38,15 @@ The interface and the program that moves the files are separate. Install what yo
 | Tray app with the app's own engine as well | `pip install "yandexdisk[engine]"`, or Settings, Sync engine, Install |
 | Only the engine, no interface (a server, a script) | the .deb, .rpm or Arch package below, or `pip install yandexdisk-engine` |
 
-`yandexdisk-engine` syncs one folder over the Yandex Disk REST API and always sends changed files whole.
-It is new; give it a folder of its own, outside the one that Yandex's daemon syncs. See
-[engine/README.md](engine/README.md) for the packages of each distribution.
+`yandexdisk-engine` works over the Yandex Disk REST API and always sends changed files whole. It syncs one folder,
+or everything: Settings, Sync engine, "Everything, in my Yandex Disk folder" lets it take the place of Yandex's
+daemon in the folder you have already. The daemon is stopped and kept off, files that are there are not downloaded
+again, and the folders the daemon leaves out stay left out. "Show what the next sync does" lists every file before
+anything happens. It is new: try it on a test folder first. See [engine/README.md](engine/README.md) for the
+packages of each distribution.
+
+Without installing Python packages: `yandexdisk-x86_64.AppImage` on the
+[releases page](https://github.com/bayramkotan/yandexdisk/releases/latest) holds the app and its engine in one file.
 
 Settings, Sync engine has the same controls for both engines: start, stop, keep off (stops it and switches off
 everything that would start it again), start at login as a background service, start with the app, install and
@@ -67,6 +73,23 @@ yandexdisk engine service enable
 
 GNOME needs the *AppIndicator and KStatusNotifierItem Support* extension to show tray icons.
 KDE Plasma, XFCE, Cinnamon, MATE, Budgie and most tiling bar setups work out of the box.
+
+### More than one account
+
+Account, "Accounts on this computer" (or the tray menu, Accounts) adds another Yandex account. Every account has its
+own folder, sign-in, settings and sync. All of them keep syncing; the tray icon and the window show one at a time.
+
+```bash
+yandexdisk accounts add work           # files go to ~/Yandex.Disk-work
+yandexdisk --account work login
+yandexdisk accounts use work
+```
+
+### Languages
+
+English and Turkish; Settings, Appearance, Language. To add one, copy
+[src/yandexdisk/locale/tr.json](src/yandexdisk/locale/tr.json) to `~/.config/yandexdisk/locale/<code>.json` and
+translate the right-hand side.
 
 ## The tray menu
 
@@ -123,11 +146,12 @@ and **Ctrl+K** opens a search box that finds any command or setting by a few let
   at the next start. Nothing is ever deleted.
 - **Storage** — what takes space in the Yandex Disk folder: folders by size with drill-down, the largest
   files, and leftover copies (numbered copies such as "name (2)", conflict copies, temporary names from
-  repairs), each compared with its original. Identical copies can be moved out in one click.
+  repairs), each compared with its original. Identical copies can be moved out in one click. With the engine signed
+  in it also measures the folders that are not synced and empties the trash on Yandex Disk.
 - **Public links** — share files and folders, copy, open or remove links.
 - **General** — start at login, run sync as a system service, desktop shortcuts (Yandex Disk folder,
-  control center, service page), the right-click menu in the file manager (Dolphin, Files, Nemo, Caja),
-  commands to bind to global keyboard shortcuts, automatic repair, restarting the daemon when it dies
+  control center, service page), the right-click menu in the file manager (Dolphin, Files, Nemo, Caja, Thunar),
+  keyboard shortcuts that work in every program (through the desktop portal), automatic repair, restarting the daemon when it dies
   without being stopped, tray click actions, check intervals, custom path to the daemon program.
 - **Background service** — runs the daemon as the systemd user service `yandexdisk-daemon.service`
   (every daemon option is passed on the command line, the command is test-run before the service is
@@ -172,7 +196,7 @@ yandexdisk repair --all       upload all of them again (or name the files)
 yandexdisk repair --strategy fresh PATH   force one of the two ways: same | fresh
 yandexdisk repair --log PATH  what the daemon sent and got back for one file
 yandexdisk repair --restore   put back files an interrupted repair left out of place
-yandexdisk filemanager add    right-click menu in Dolphin, Files, Nemo, Caja (status, remove)
+yandexdisk filemanager add    right-click menu in Dolphin, Files, Nemo, Caja, Thunar (status, remove)
 yandexdisk fm link PATH       what that menu runs: link | unlink | web | repair | exclude
 yandexdisk service install    run the daemon as a systemd user service (status, start, stop,
                               restart, disable, remove, logs, linger on|off)
@@ -180,6 +204,8 @@ yandexdisk shortcuts create   desktop shortcuts: folder, app, service (or remove
 yandexdisk login              sign in from the terminal
 yandexdisk doctor             diagnostics report
 yandexdisk doctor --report FILE   full support report (checks, status, logs, settings; no passwords)
+yandexdisk accounts [add|use|remove NAME]   more than one Yandex account
+yandexdisk --account NAME …   any command for that account
 yandexdisk open | web         open the folder or the web disk
 yandexdisk settings [PAGE]    open a settings page in the running app
 yandexdisk quit [--stop]      quit the running tray app

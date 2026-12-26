@@ -10,7 +10,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-UNIT = "yandexdisk-daemon.service"
+from .settings import PROFILE
+
+UNIT = f"yandexdisk-daemon-{PROFILE}.service" if PROFILE else "yandexdisk-daemon.service"
 UNIT_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd" / "user"
 UNIT_FILE = UNIT_DIR / UNIT
 AUTOSTART_DIRS = [Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart",
@@ -80,7 +82,7 @@ def render_unit(binary: str, config: str) -> str:
         "Type=simple",
         "Environment=LC_ALL=C",
         f"ExecStart={cmd}",
-        f"ExecStop={_q(binary)} stop",
+        f"ExecStop={_q(binary)} stop" + (f" {_q('--config=' + config)}" if PROFILE and config else ""),
         "Restart=on-failure",
         "RestartSec=30",
         "TimeoutStopSec=30",
@@ -115,7 +117,7 @@ def preflight(binary: str, config: str, seconds: float = 8) -> tuple[bool, str]:
         p.wait(timeout=15)
     except subprocess.TimeoutExpired:
         p.kill()
-    _run([binary, "stop"], timeout=20)
+    _run([binary, "stop", *([f"--config={config}"] if PROFILE and config else [])], timeout=20)
     return True, "The daemon ran in the foreground without errors."
 
 

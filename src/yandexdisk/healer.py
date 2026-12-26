@@ -39,6 +39,8 @@ class Healer(QObject):
         if self.running:
             return "A repair is already running."
         ctx = self.ctx
+        if ctx.daemon.by_engine:
+            return "Nothing to repair: the app's own engine always sends files whole."
         if not ctx.daemon.status.running:
             return "Start sync first. The daemon has to be running to upload the files again."
         log = ctx.sync_log()

@@ -12,8 +12,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QHBoxLayout, QHe
                                QPushButton, QStackedWidget, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from ... import heal, icons, scan
+from ... import engine_link, heal, icons, scan
 from ...status import format_size
+from ...i18n import t
 from ..widgets import Page, ago, button, label, row
 
 SHARE = Qt.UserRole + 1
@@ -21,6 +22,8 @@ SHARE = Qt.UserRole + 1
 
 class _Bridge(QObject):
     done = Signal(object)
+    sized = Signal(str, object)
+    trash = Signal(str)
 
 
 class _BarDelegate(QStyledItemDelegate):
@@ -90,7 +93,12 @@ class StoragePage(Page):
         tv.addWidget(self.totals)
         tv.addWidget(self.sub)
         head.addLayout(tv, 1)
+        self.b_empty = button("Empty the trash", "trash", "Danger", tip="Deletes what is in the trash on Yandex Disk "
+                              "for good")
+        self.b_empty.clicked.connect(self._empty_trash)
+        self._bridge.trash.connect(self._trash_done)
         head.addWidget(self.b_trash)
+        head.addWidget(self.b_empty)
         head.addWidget(self.b_scan)
         self.body.addLayout(head)
         self.body.addSpacing(6)
@@ -101,7 +109,7 @@ class StoragePage(Page):
         tab_row = QHBoxLayout()
         tab_row.setSpacing(6)
         self._tab_buttons = []
-        for i, text in enumerate(["Folders", "Largest files", "Leftover copies"]):
+        for i, text in enumerate(["Folders", "Largest files", "Leftover copies", "Not synced"]):
             b = QPushButton(text)
             b.setCheckable(True)
             b.setObjectName("Tab")
@@ -173,6 +181,24 @@ class StoragePage(Page):
                           select=True))
         self.stack.addWidget(w)
 
+        # ---- folders that are left out: only the server knows their size
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 6, 0, 0)
+        self.away_text = label("", "Muted", wrap=True)
+        v.addWidget(self.away_text)
+        self.away = _table(["Folder", "Size on Yandex Disk", "Files"], stretch=(0,))
+        v.addWidget(self.away)
+        self.b_measure = button("Measure them", "sync", "Primary")
+        self.b_measure.clicked.connect(self._measure)
+        b_ex = button("Excluded folders", "exclude")
+        b_ex.clicked.connect(lambda: ctx.show_page("exclusions"))
+        v.addLayout(row(self.b_measure, b_ex))
+        self._bridge.sized.connect(self._away_sized)
+        self._away: dict[str, object] = {}
+        self._measuring = 0
+        self.stack.addWidget(w)
+
         ctx.daemon.statusChanged.connect(self._on_status)
         self._totals()
         self._fill()
@@ -183,8 +209,81 @@ class StoragePage(Page):
             self.start_scan()                 # the folder became known after the page opened
 
     # ------------------------------------------------------------------ scan
+    def _api(self) -> bool:
+        """The server can be asked: the engine is installed and signed in."""
+        return engine_link.ready() and engine_link.mod("auth").signed_in()
+
+    def _fill_away(self):
+        dirs = [d for d in self.ctx.load_ydconfig().exclude_dirs if d != ".yandexdisk-engine"]
+        api = self._api()
+        self.b_empty.setVisible(api)
+        self.b_measure.setEnabled(api and bool(dirs) and not self._measuring)
+        if not dirs:
+            text = "No folder is left out: everything on Yandex Disk is synced."
+        elif not api:
+            text = ("These folders are not synced. To see how big they are on Yandex Disk, sign in on the Sync engine page; the "
+                    "engine does not have to run for that.")
+        else:
+            text = "These folders are not synced. The size is what they take on Yandex Disk."
+            known = [v for v in (self._away.get(d) for d in dirs) if isinstance(v, tuple)]
+            if known:
+                text += f" Together they hold {format_size(sum(v[1] for v in known))}."
+        self.away_text.setText(text)
+        self.away.setRowCount(len(dirs))
+        for i, d in enumerate(dirs):
+            v = self._away.get(d)
+            self.away.setItem(i, 0, QTableWidgetItem(icons.icon("folder", "#8D95A3"), d))
+            self.away.setItem(i, 1, QTableWidgetItem(format_size(v[1]) if isinstance(v, tuple) else str(v or "")))
+            self.away.setItem(i, 2, QTableWidgetItem(f"{v[0]:,}" if isinstance(v, tuple) else ""))
+
+    def _measure(self):
+        dirs = [d for d in self.ctx.load_ydconfig().exclude_dirs if d != ".yandexdisk-engine"]
+        self._measuring = len(dirs)
+        self._away = {d: "…" for d in dirs}
+        self._fill_away()
+
+        def work():
+            client = engine_link.mod("api").Client()
+            for d in dirs:
+                try:
+                    got = client.folder_size("/" + d.strip("/"))
+                except Exception as e:            # noqa: BLE001 - shown in the table
+                    got = str(e)
+                self._bridge.sized.emit(d, got)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _away_sized(self, d: str, got):
+        self._away[d] = got
+        self._measuring = max(self._measuring - 1, 0)
+        self._fill_away()
+
+    def _empty_trash(self):
+        size = self.ctx.daemon.status.trash
+        if QMessageBox.question(self, "Empty the trash", "Delete everything in the trash on Yandex Disk"
+                                + (f" ({format_size(size)})" if size else "") + " for good? This cannot be undone. "
+                                "Files that the app or the engine deleted can only be brought back from there.") \
+                != QMessageBox.Yes:
+            return
+        self.b_empty.setEnabled(False)
+
+        def work():
+            try:
+                engine_link.mod("api").Client().empty_trash()
+                self._bridge.trash.emit("")
+            except Exception as e:                # noqa: BLE001
+                self._bridge.trash.emit(str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _trash_done(self, err: str):
+        self.b_empty.setEnabled(True)
+        self.ctx.log("error" if err else "info", err or "The trash on Yandex Disk is empty")
+        if err:
+            QMessageBox.warning(self, "Empty the trash", err)
+        self.ctx.daemon.refresh()
+
     def on_show(self):
         self._totals()
+        self._fill_away()
         if self.result is None and self._running is None:
             self.start_scan()
 
@@ -239,7 +338,7 @@ class StoragePage(Page):
         if r.errors:
             note += f". {r.errors} items could not be read"
         if st.used and r.total < st.used * 0.98 and self.ctx.load_ydconfig().exclude_dirs:
-            note += ". Excluded folders exist only on Yandex Disk and are not counted here"
+            note += ". Folders that are not synced are not counted here; see Not synced"
         self.sub.setText(note + ".")
 
     # ------------------------------------------------------------------ fill
@@ -250,7 +349,7 @@ class StoragePage(Page):
         parent = max(r.sizes.get(self._cwd, 0), 1) if r else 1
         self.folders.setRowCount(len(rows))
         for i, (name, rel, size, count, is_dir) in enumerate(rows):
-            it = QTableWidgetItem(icons.icon("folder" if is_dir else "file", "#8D95A3"), name)
+            it = QTableWidgetItem(icons.icon("folder" if is_dir else "file", "#8D95A3"), t(name) if not rel else name)
             it.setData(Qt.UserRole, rel if is_dir else None)
             it.setToolTip(rel or name)
             self.folders.setItem(i, 0, it)
@@ -269,7 +368,7 @@ class StoragePage(Page):
             it.setToolTip(rel)
             self.files.setItem(i, 0, it)
             self.files.setItem(i, 1, QTableWidgetItem(format_size(size)))
-            self.files.setItem(i, 2, QTableWidgetItem(ago(mtime)))
+            self.files.setItem(i, 2, QTableWidgetItem(t(ago(mtime))))
         self._fill_leftovers()
 
     def _fill_leftovers(self):
@@ -280,10 +379,10 @@ class StoragePage(Page):
             it.setData(Qt.UserRole, lo.path)
             it.setToolTip(f"{lo.path}\nOriginal: {lo.base}")
             self.left.setItem(i, 0, it)
-            self.left.setItem(i, 1, QTableWidgetItem(scan.KIND_TEXT[lo.kind]))
-            self.left.setItem(i, 2, QTableWidgetItem(lo.text))
+            self.left.setItem(i, 1, QTableWidgetItem(t(scan.KIND_TEXT[lo.kind])))
+            self.left.setItem(i, 2, QTableWidgetItem(t(lo.text)))
             self.left.setItem(i, 3, QTableWidgetItem(format_size(lo.size)))
-            self.left.setItem(i, 4, QTableWidgetItem(ago(lo.mtime)))
+            self.left.setItem(i, 4, QTableWidgetItem(t(ago(lo.mtime))))
         same = [lo for lo in los if lo.verdict == "identical"]
         self._tab_buttons[2].setText(f"Leftover copies ({len(los)})" if los else "Leftover copies")
         if not self.result:

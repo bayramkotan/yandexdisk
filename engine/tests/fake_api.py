@@ -4,6 +4,7 @@ import json
 import threading
 import time
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -20,6 +21,8 @@ class Fake:
         self.late = 0.0                          # uploads answer 202 and appear this much later
         self.total_lie = 0                       # listings claim this many more items
         self.lose_answer = 0                     # uploads arrive, but the connection drops before the answer
+        self.revisions = True                    # the disk tells its revision number
+        self.modified = {}                       # path -> time in listings
         self.hook = None                         # called with (method, path) before a request is served
         fake = self
 
@@ -91,6 +94,8 @@ class Fake:
         d = {"name": p.rsplit("/", 1)[1], "path": "disk:" + p, "type": "dir" if v is None else "file"}
         if v is not None:
             d.update(md5=hashlib.md5(v).hexdigest(), size=len(v))
+            if p in self.modified:
+                d["modified"] = self.modified[p]
         return d
 
     def land(self, path, data, old):
@@ -118,6 +123,12 @@ class Fake:
             return h.out(200, raw=v) if v is not None else h.out(404, no)
         if h.headers.get("Authorization") != f"OAuth {self.token}":
             return h.out(401, {"error": "UnauthorizedError", "description": "bad token"})
+        if path == "/":
+            return h.out(200, {"revision": zlib.crc32(repr(sorted(self.tree.items())).encode())}
+                         if self.revisions else {"total_space": 1})
+        if path == "/trash/resources" and h.command == "DELETE":
+            self.trash.clear()
+            return h.out(204)
         p = "/" + q.get("path", "").strip("/")
         parent = p.rsplit("/", 1)[0] or "/"
         if path == "/resources/upload":

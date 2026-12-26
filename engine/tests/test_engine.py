@@ -327,7 +327,7 @@ def test_unsuitable_folders_are_refused(fake, tmp_path):
     for bad in ("", "/", str(home), str(home.parent), str(daemon), str(daemon / "sub"), str(tmp_path / "cfg")):
         with pytest.raises(engine.Refused):
             engine.check_pair(bad, "/t")
-    for bad in ("/", "", "/a/../b"):
+    for bad in ("", " ", "/a/../b"):
         with pytest.raises(engine.Refused):
             engine.check_pair(str(home / "ok"), bad)
     assert engine.check_pair(str(home / "ok"), "disk:/a//b/")[1] == "/a/b"

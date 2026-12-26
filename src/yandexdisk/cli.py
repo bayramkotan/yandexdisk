@@ -37,6 +37,9 @@ def _daemon(args: list[str], capture: bool = False) -> tuple[int, str]:
         from .diagnostics import install_hint
         print("yandex-disk is not installed. Install it with:\n  " + install_hint(), file=sys.stderr)
         return 127, ""
+    from .settings import PROFILE
+    if PROFILE and "-c" not in args:
+        args = [*args, *_cfg_args()]              # an account of its own has a daemon of its own
     env = dict(os.environ, LC_ALL="C", LANG="C")
     if capture:
         p = subprocess.run([binary, *args], capture_output=True, text=True, env=env)
@@ -240,7 +243,7 @@ def cmd_repair(a) -> int:
 
     def interrupted(*_):
         raise KeyboardInterrupt
-    for sig in (signal.SIGTERM, signal.SIGHUP):     # a closed terminal is an interruption too
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):     # a closed terminal is an interruption too
         signal.signal(sig, interrupted)
     from . import heal, synclog
     if a.restore:
@@ -523,6 +526,54 @@ def cmd_daemon(a) -> int:
     return _daemon(["start", *_cfg_args()])[0]
 
 
+def cmd_background(a) -> int:
+    """Start what this account wants to have running, without a window. The tray app calls this for the
+    accounts that it does not show."""
+    from . import engine_link, service
+    s = _settings()
+    if s["start_daemon_on_launch"] and not s["daemon_off"] and _binary() and not (
+            service.state().enabled if service.available() else False) and _status_now().state == "stopped":
+        from . import ydconfig
+        auth = Path(ydconfig.load(os.path.expanduser(s["config_path"])).auth).expanduser()
+        if auth.is_file():
+            _daemon(["start", *_cfg_args()], capture=True)
+    if s["engine_autostart"] and not s["engine_off"] and engine_link.version():
+        return engine_link.mod("cli").main(["start"])
+    return 0
+
+
+def cmd_accounts(a) -> int:
+    from . import profiles
+    from .settings import PROFILE
+    try:
+        if a.action == "add":
+            cfg = profiles.add(a.name or "", a.folder or "")
+            print(f"Account {a.name} is ready. Its daemon settings are in {cfg}.\nSign in with: "
+                  f"yandexdisk --account {a.name} login")
+        elif a.action == "remove":
+            if not a.name or a.name == PROFILE:
+                print("Switch to another account first: yandexdisk accounts use default" if a.name else "Which one?")
+                return 1
+            subprocess.run(profiles.command("--account", a.name, "stop"), capture_output=True)
+            subprocess.run(profiles.command("--account", a.name, "engine", "stop"), capture_output=True)
+            print(f"Removed. Its settings were moved to {profiles.remove(a.name)}; its files stay where they are.")
+        elif a.action == "use":
+            name = "" if a.name in (None, "", "default") else a.name
+            if name not in profiles.names():
+                print(f"There is no account called {name}.")
+                return 1
+            if not _send(f"account:{name}"):
+                profiles.use(name)
+            print(f"{profiles.title(name)} is in use.")
+        else:
+            for name in profiles.names():
+                print(f"{'*' if name == PROFILE else ' '} {name or 'default':16} {profiles.daemon_config(name)}")
+    except ValueError as e:
+        print(e)
+        return 1
+    return 0
+
+
 def cmd_service(a) -> int:
     from . import service
     if not service.available():
@@ -600,7 +651,10 @@ def cmd_shortcuts(a) -> int:
 
 
 def cmd_update(a) -> int:
-    from . import engine_link
+    from . import engine_link, profiles
+    if profiles.appimage():
+        print("Download the new AppImage: https://github.com/bayramkotan/yandexdisk/releases/latest")
+        return 0
     base = [sys.executable, "-m", "pip", "install", "--upgrade", "yandexdisk"]
     if engine_link.version():
         base.append(engine_link.PACKAGE)
@@ -616,6 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="yandexdisk",
         description="Tray control center for the Yandex Disk console client. Run with no command to start "
                     "the tray app.")
+    ap.add_argument("--account", metavar="NAME", help="use this account (see: yandexdisk accounts)")
     ap.add_argument("--hidden", action="store_true", help="start in the tray without opening the window")
     ap.add_argument("--page", choices=PAGES, help="open the control center on this page")
     sub = ap.add_subparsers(dest="command", metavar="command")
@@ -663,7 +718,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("filemanager", help="add or remove the right-click menu in the file manager")
     p.add_argument("action", choices=["status", "add", "remove"], nargs="?", default="status")
-    p.add_argument("manager", nargs="?", choices=["dolphin", "nautilus", "nemo", "caja"])
+    p.add_argument("manager", nargs="?", choices=["dolphin", "nautilus", "nemo", "caja", "thunar"])
     p.set_defaults(func=cmd_filemanager)
 
     p = sub.add_parser("repair", help="list stuck files, or re-upload them from scratch")
@@ -684,6 +739,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("engine", help="the app's own sync engine: install, or any yandexdisk-engine command")
     p.add_argument("args", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_engine)
+    p = sub.add_parser("accounts", help="more than one Yandex account: list, add, use, remove")
+    p.add_argument("action", choices=["list", "add", "use", "remove"], nargs="?", default="list")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--folder", help="for add: where its files go (default ~/Yandex.Disk-NAME)")
+    p.set_defaults(func=cmd_accounts)
+    sub.add_parser("background", help="start this account's sync without a window").set_defaults(func=cmd_background)
     p = sub.add_parser("service", help="run the daemon as a systemd user service")
     p.add_argument("action", choices=["status", "install", "enable", "disable", "remove", "start", "stop",
                                       "restart", "logs", "linger"])
@@ -700,9 +761,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
+    if raw[:1] == ["--account"] and len(raw) > 1:     # before anything reads the settings
+        from . import profiles
+        name = "" if raw[1] == "default" else raw[1]
+        if name not in profiles.names():
+            print(f"There is no account called {name}. Add it with: yandexdisk accounts add {name}", file=sys.stderr)
+            return 2
+        profiles.activate(name)
+        raw = raw[2:]
     if raw[:1] == ["engine"]:               # everything after it belongs to the engine, options too
         return cmd_engine(argparse.Namespace(args=raw[1:]))
-    argv = list(sys.argv[1:] if argv is None else argv)
+    argv = raw
     if argv and argv[0] in VERSION_FLAGS:
         print(f"yandexdisk {__version__}")
         return 0

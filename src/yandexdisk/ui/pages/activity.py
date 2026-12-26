@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QHeade
                                QMessageBox, QTableWidget, QTableWidgetItem)
 
 from ... import icons
+from ...i18n import t
 from ..widgets import Page, ago, button, label, row
 
 
@@ -81,7 +82,7 @@ class ActivityPage(Page):
             it.setToolTip(e["path"])
             self.table.setItem(r, 0, it)
             self.table.setItem(r, 1, QTableWidgetItem(os.path.dirname(e["path"]) or "—"))
-            when = QTableWidgetItem(ago(e["time"], now))
+            when = QTableWidgetItem(t(ago(e["time"], now)))
             when.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["time"])))
             self.table.setItem(r, 2, when)
         total = len(self.ctx.history.items)
@@ -173,10 +174,10 @@ class PublishedPage(Page):
             it.setData(Qt.UserRole, e["path"])
             self.table.setItem(r, 0, it)
             self.table.setItem(r, 1, QTableWidgetItem(e.get("url", "")))
-            self.table.setItem(r, 2, QTableWidgetItem(ago(e.get("time", 0))))
+            self.table.setItem(r, 2, QTableWidgetItem(t(ago(e.get("time", 0)))))
         if not items:
             self.table.setRowCount(1)
-            empty = QTableWidgetItem("No public links yet. Share a file to get one.")
+            empty = QTableWidgetItem(t("No public links yet. Share a file to get one."))
             empty.setFlags(Qt.NoItemFlags)
             self.table.setItem(0, 0, empty)
 

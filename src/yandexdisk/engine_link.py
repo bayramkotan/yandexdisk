@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 PACKAGE = "yandexdisk-engine"
+NEEDED = (0, 1, 5)
 SYSTEM_LIB = Path("/usr/lib/yandexdisk-engine")       # where the .deb, .rpm and Arch packages put it
 
 
@@ -37,6 +38,12 @@ def version() -> str:
     """The version in use, or '' when the engine is not installed."""
     ways = installed()
     return next(iter(ways.values()), "")
+
+
+def ready() -> bool:
+    """Installed, and new enough for this app. An older one can only be updated from here."""
+    v = version()
+    return bool(v) and tuple(int(x) if x.isdigit() else 0 for x in v.split(".")[:3]) >= NEEDED
 
 
 def forget_modules() -> None:

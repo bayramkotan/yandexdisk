@@ -7,14 +7,23 @@ import sqlite3
 import sys
 import threading
 import time
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
+def profile() -> str:
+    """The account in use: "" is the first one. Every other account has its own folders, token and index."""
+    name = os.environ.get("YANDEXDISK_PROFILE", "")
+    if name and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", name):
+        raise ValueError("An account name has up to 32 of a-z, 0-9, - and _")
+    return name
+
+
 def _dir(env: str, fallback: str, win: str) -> Path:
-    if sys.platform == "win32":
-        return Path(os.environ.get(win, Path.home())) / "yandexdisk-engine"
-    return Path(os.environ.get(env) or Path.home() / fallback) / "yandexdisk-engine"
+    root = os.environ.get(win) if sys.platform == "win32" else os.environ.get(env)
+    base = Path(root or (Path.home() if sys.platform == "win32" else Path.home() / fallback)) / "yandexdisk-engine"
+    return base / "profiles" / profile() if profile() else base
 
 
 def config_dir() -> Path:
@@ -47,7 +56,12 @@ DEFAULT_REMOTE = "/yandexdisk-engine-test"
 
 LIMITS = {"local_seconds": (0.2, 3600, float), "remote_seconds": (1, 86400, float), "transfers": (1, 16, int),
           "settle_seconds": (0, 600, float), "max_deletes": (0, 100000, int), "max_delete_share": (0, 1, float),
-          "trash_days": (1, 3650, int)}
+          "trash_days": (1, 3650, int), "full_seconds": (30, 86400, float)}
+
+
+def clean_rel(path: str) -> str:
+    """A path inside the synced folder, without anything around it."""
+    return "/".join(p for p in str(path).strip().replace("\\", "/").split("/") if p and p != ".")
 
 
 @dataclass
@@ -61,6 +75,10 @@ class Config:
     max_deletes: int = 10             # more deletions than this AND max_delete_share need a yes
     max_delete_share: float = 0.25
     trash_days: int = 30              # how long replaced local copies are kept
+    full_seconds: float = 600.0       # list all of Yandex Disk at least this often, even when it reports no change
+    proxy: str = "auto"               # auto (system settings), no, or http://user:password@host:port
+    daemon_config: str = ""           # where the settings of Yandex's daemon are, when not in the usual place
+    exclude: list = field(default_factory=list)       # folders and files left alone, by path in the synced folder
     ignore: list = field(default_factory=lambda: ["*.part", "*.crdownload", "~$*", ".~lock.*", "*.swp",
                                                   ".Trash-*", ".directory", "Thumbs.db", "desktop.ini",
                                                   ".DS_Store"])
@@ -84,6 +102,16 @@ class Config:
             if not isinstance(value, list):
                 raise ValueError("ignore is a list of name patterns")
             self.ignore = [str(v).strip() for v in value if str(v).strip()]
+        elif key == "exclude":
+            value = value.split("\n") if isinstance(value, str) else value
+            if not isinstance(value, list):
+                raise ValueError("exclude is a list of paths")
+            self.exclude = sorted({c for v in value if (c := clean_rel(v))})
+        elif key == "proxy":
+            value = str(value).strip() or "auto"
+            if value not in ("auto", "no") and not re.match(r"https?://[^/\s]+$", value):
+                raise ValueError("proxy is auto, no or an address like http://host:port")
+            self.proxy = value
         elif key in LIMITS:
             low, high, kind = LIMITS[key]
             try:
@@ -93,13 +121,13 @@ class Config:
             if not low <= value <= high:
                 raise ValueError(f"{key} has to be between {low} and {high}")
             setattr(self, key, value)
-        elif key in ("local", "remote"):
+        elif key in ("local", "remote", "daemon_config"):
             setattr(self, key, str(value))
         else:
             raise ValueError(f"There is no setting called {key}")
 
     def save(self) -> None:
-        write_json(config_dir() / "config.json", asdict(self))
+        write_json(config_dir() / "config.json", asdict(self), private=True)
 
 
 # ----------------------------------------------------------------------- index
@@ -109,6 +137,7 @@ class Entry:
     md5: str = ""
     size: int = 0
     sig: str = ""                     # local only: size, times, inode of the file when it was hashed
+    mtime: float = field(default=0.0, compare=False)      # when its content was last changed, if known
 
 
 class Index:

@@ -1,16 +1,19 @@
 """The part of the Yandex Disk REST API that the engine uses. Standard library only."""
 from __future__ import annotations
 
+import datetime
 import http.client
+import io
 import json
 import os
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import __version__, auth
+from . import __version__, auth, store
 
 BASE = "https://cloud-api.yandex.net/v1/disk"
 PAGE = 500
@@ -51,8 +54,28 @@ def base_url() -> str:
     return os.environ.get("YANDEXDISK_ENGINE_API", BASE).rstrip("/")
 
 
+def opener(proxy: str = "auto") -> urllib.request.OpenerDirector:
+    """auto follows the system's proxy settings, no ignores them, an address is used as it is."""
+    if proxy == "auto":
+        return urllib.request.build_opener()
+    return urllib.request.build_opener(urllib.request.ProxyHandler(
+        {} if proxy == "no" else {"http": proxy, "https": proxy}))
+
+
+def when(text: str) -> float:
+    """The time in an answer such as 2026-12-23T17:00:00+00:00, or 0."""
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return 0.0
+
+
 class Client:
-    def __init__(self, tokens: "auth.Tokens | None" = None, stop=None, pause: float = 1.0):
+    def __init__(self, tokens: "auth.Tokens | None" = None, stop=None, pause: float = 1.0,
+                 proxy: str | None = None):
+        self.proxy = proxy if proxy is not None else store.Config.load().proxy
+        self._opener = opener(self.proxy)
+        self._local = threading.local()          # one open connection per thread, for the many small questions
         self.tokens = tokens or auth.Tokens()
         self.stop = stop or (lambda: False)
         self.pause = pause                       # first wait between tries; doubles every time
@@ -75,6 +98,36 @@ class Client:
         while time.time() < end and not self.stop():
             time.sleep(min(0.2, max(end - time.time(), 0)))
 
+    def _direct(self) -> bool:
+        host = urllib.parse.urlsplit(base_url()).hostname or ""
+        return self.proxy == "no" or (self.proxy == "auto" and (
+            not urllib.request.getproxies() or bool(urllib.request.proxy_bypass(host))))
+
+    def _get(self, url: str, headers: dict) -> tuple[int, bytes]:
+        """GET over a connection that stays open: a new TLS handshake for every folder of a big disk
+        would take longer than the listing itself."""
+        u = urllib.parse.urlsplit(url)
+        for fresh in (False, True):
+            conn = getattr(self._local, "conn", None)
+            if conn is None or fresh:
+                kind = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+                conn = self._local.conn = kind(u.netloc, timeout=60)
+                fresh = True
+            try:
+                conn.request("GET", u.path + ("?" + u.query if u.query else ""), headers=headers)
+                r = conn.getresponse()
+                body = r.read()
+            except (OSError, http.client.HTTPException):
+                conn.close()
+                self._local.conn = None
+                if fresh:                         # not an old connection that the server had closed
+                    raise
+                continue
+            if r.status >= 400 or r.status in (301, 302, 303, 307, 308):
+                raise urllib.error.HTTPError(url, r.status, r.reason, r.headers, io.BytesIO(body))
+            return r.status, body
+        raise http.client.HTTPException("no answer")
+
     def call(self, method: str, where: str, /, *, tries: int = 4, **query) -> tuple[int, dict]:
         url = base_url() + where
         if query:
@@ -82,11 +135,13 @@ class Client:
         refreshed = False
         n = 0
         while True:
-            req = urllib.request.Request(url, method=method, headers={
-                "Authorization": f"OAuth {self.tokens.access()}", "Accept": "application/json",
-                "User-Agent": AGENT})
+            headers = {"Authorization": f"OAuth {self.tokens.access()}", "Accept": "application/json",
+                       "User-Agent": AGENT}
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
+                if method == "GET" and self._direct():
+                    code, body = self._get(url, headers)
+                    return code, json.loads(body) if body else {}
+                with self._opener.open(urllib.request.Request(url, method=method, headers=headers), timeout=60) as r:
                     body = r.read()
                     return r.status, json.loads(body) if body else {}
             except urllib.error.HTTPError as e:
@@ -106,6 +161,38 @@ class Client:
     def disk(self) -> dict:
         return self.call("GET", "/")[1]
 
+    def revision(self) -> str:
+        """A number that grows with every change on the disk, or "" when Yandex does not tell it."""
+        return str(self.call("GET", "/", fields="revision")[1].get("revision") or "")
+
+    def publish(self, path: str) -> str:
+        """Share a file or folder. Returns the public link."""
+        self.call("PUT", "/resources/publish", path=path)
+        return self.call("GET", "/resources", path=path, fields="public_url")[1].get("public_url", "")
+
+    def unpublish(self, path: str) -> None:
+        self.call("PUT", "/resources/unpublish", path=path)
+
+    def empty_trash(self) -> None:
+        """Deletes everything in the trash on Yandex Disk for good."""
+        self._finish(*self.call("DELETE", "/trash/resources"))
+
+    def folder_size(self, path: str, on_step=None) -> tuple[int, int]:
+        """(files, bytes) in a folder on Yandex Disk, with everything below it."""
+        files = total = 0
+        stack = [path]
+        while stack and not self.stop():
+            cur = stack.pop()
+            for it in self.folder(cur):
+                if it.get("type") == "dir":
+                    stack.append(f"{cur.rstrip('/')}/{it['name']}")
+                else:
+                    files += 1
+                    total += int(it.get("size") or 0)
+            if on_step:
+                on_step(files, total)
+        return files, total
+
     def meta(self, path: str) -> dict | None:
         """Type, md5 and size of one item, or None when it is not there."""
         try:
@@ -117,7 +204,7 @@ class Client:
         """Everything directly inside a folder. A list that shifted while it was read page by
         page is thrown away and read again: a file missing from it would look deleted."""
         fields = ("_embedded.total,_embedded.items.name,_embedded.items.type,"
-                  "_embedded.items.md5,_embedded.items.size")
+                  "_embedded.items.md5,_embedded.items.size,_embedded.items.modified")
         for attempt in range(4):
             items: dict[str, dict] = {}
             total, offset, steady = None, 0, True
@@ -170,7 +257,7 @@ class Client:
 
     def mkdirs(self, path: str) -> None:
         cur = ""
-        for part in path.strip("/").split("/"):
+        for part in filter(None, path.split("/")):
             cur += "/" + part
             m = self.meta(cur)
             if m is None:
@@ -205,7 +292,7 @@ class Client:
             req = urllib.request.Request(href, data=file, method="PUT", headers={
                 "Content-Length": str(size), "Content-Type": "application/octet-stream", "User-Agent": AGENT})
             try:
-                with urllib.request.urlopen(req, timeout=300):
+                with self._opener.open(req, timeout=300):
                     pass
             except urllib.error.HTTPError as e:
                 if e.code not in RETRY or n == 3 or self.stop():
@@ -234,8 +321,8 @@ class Client:
             out.seek(0)
             out.truncate()
             try:
-                with urllib.request.urlopen(urllib.request.Request(href, headers={"User-Agent": AGENT}),
-                                            timeout=300) as r:
+                with self._opener.open(urllib.request.Request(href, headers={"User-Agent": AGENT}),
+                                       timeout=300) as r:
                     while chunk := r.read(256 * 1024):
                         if self.stop():
                             raise Offline("Stopped")

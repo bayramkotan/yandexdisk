@@ -7,9 +7,10 @@ import threading
 import time
 import urllib.request
 
-from PySide6.QtCore import QObject, QProcess, Signal
+from PySide6.QtCore import QObject, QProcess, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 
-from . import __version__, engine_link
+from . import __version__, engine_link, profiles
 
 PYPI = "https://pypi.org/pypi/yandexdisk/json"
 
@@ -68,6 +69,10 @@ class Updater(QObject):
     def install(self):
         if self.proc is not None:
             return
+        if profiles.appimage():
+            QDesktopServices.openUrl(QUrl("https://github.com/bayramkotan/yandexdisk/releases/latest"))
+            self.installed.emit(False, "Download the new AppImage from the page that opened and use it in place of this one.")
+            return
         self._attempt = 0
         self._run_pip()
 
@@ -116,7 +121,4 @@ class Updater(QObject):
         self.installed.emit(False, "The update did not install. The pip output above says why.")
 
     def restart_app(self):
-        """Start a fresh copy after this one has quit (it holds the single-instance lock)."""
-        cmd = f"sleep 2; exec '{sys.executable}' -m yandexdisk --page about"
-        QProcess.startDetached("/bin/sh", ["-c", cmd])
-        self.ctx.quit(stop_daemon=False)
+        self.ctx.relaunch("--page", "about")

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QListWidget, QL
 from ... import diagnostics, icons
 from ... import status as S
 from ...status import format_size
+from ...i18n import t
 from ..widgets import Page, StateRing, ago, button, label, row
 
 DESCRIPTIONS = {
@@ -114,8 +115,8 @@ class OverviewPage(Page):
 
     def _banner_action(self):
         act = self.banner_btn.property("action")
-        if act == "install":
-            self.ctx.copy(diagnostics.install_hint(), "Install command copied")
+        if act == "engine":
+            self.ctx.show_page("engine")
         elif act == "login":
             self.ctx.login()
         elif act == "stuck":
@@ -151,8 +152,11 @@ class OverviewPage(Page):
 
         problem = None
         if st.state == S.MISSING:
-            problem = ("yandex-disk is not installed. Install it, then come back here. "
-                       f"Command: {diagnostics.install_hint()}", "Copy install command", "install")
+            problem = ("Yandex's daemon is not installed on this computer. Use the app's own engine instead, or install "
+                       "the daemon there.", "Choose the sync engine", "engine")
+        elif self.ctx.daemon.by_engine:
+            if st.errors:
+                problem = ("The engine reports: " + "; ".join(st.errors), "Open Sync engine", "engine")
         elif not self.ctx.signed_in():
             problem = ("You are not signed in to Yandex. Sign in so the daemon can sync your files.",
                        "Sign in", "login")
@@ -183,12 +187,12 @@ class OverviewPage(Page):
             name = os.path.basename(path.rstrip("/")) or path
             parent = os.path.dirname(path)
             it = QListWidgetItem(icons.icon("folder" if entry["kind"] == "dir" else "file", "#8D95A3"),
-                                 f"{name}      in {parent or 'the root folder'}, {ago(entry['time'])}")
+                                 t(f"{name}      in {parent or 'the root folder'}, {ago(entry['time'])}"))
             it.setData(Qt.UserRole, os.path.join(base, path))
             it.setToolTip(os.path.join(base, path))
             self.recent.addItem(it)
         if not self.ctx.history.items:
-            it = QListWidgetItem("Nothing synced yet. Items appear here as the daemon reports them.")
+            it = QListWidgetItem(t("Nothing synced yet. Items appear here as the daemon reports them."))
             it.setFlags(Qt.NoItemFlags)
             self.recent.addItem(it)
 

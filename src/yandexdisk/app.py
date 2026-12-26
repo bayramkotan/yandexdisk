@@ -13,10 +13,11 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
-from . import __version__, heal, icons, service, synclog, theme, ydconfig
+from . import __version__, engine_link, heal, i18n, icons, profiles, service, synclog, theme, ydconfig
 from . import status as S
 from .daemon import Daemon
-from .settings import LOG_FILE, History, Published, Settings
+from .engine_state import EngineDriver, proxy_url
+from .settings import LOG_FILE, PROFILE, History, Published, Settings
 
 SERVER_NAME = f"yandexdisk-{os.getuid() if hasattr(os, 'getuid') else 'user'}"
 
@@ -57,6 +58,9 @@ class Context(QObject):
         self._file_log = self._make_file_logger()
         self.colors = theme.apply(app, self.settings["theme"])
         self.daemon = Daemon(self.settings, self)
+        self.account = PROFILE
+        os.environ["YANDEXDISK_DAEMON_CONFIG"] = os.path.expanduser(self.settings["config_path"])
+        self.daemon.engine = EngineDriver(self)
         self.daemon.logged.connect(self.log)
         self.daemon.statusChanged.connect(self._on_status)
         self.daemon.stateChanged.connect(self._on_state)
@@ -83,6 +87,12 @@ class Context(QObject):
         from .updater import Updater
         self.updater = Updater(self)
         self.updater.checked.connect(self._update_checked)
+        from .portal import Shortcuts
+        self.shortcuts = Shortcuts(self)
+        self.shortcuts.pressed.connect(self._global_key)
+        self.shortcuts.state.connect(lambda ok, text: self.log("info" if ok else "warn", f"Global shortcuts: {text}"))
+        self.settingChanged.connect(lambda k, v: k == "global_shortcuts" and (
+            self.shortcuts.start() if v else self.shortcuts.stop()))
         self.window = None
         self.tray = None
         self._new_this_sync: list[dict] = []
@@ -125,6 +135,9 @@ class Context(QObject):
             QTimer.singleShot(1500, self._autostart_daemon)
         if self.settings["engine_autostart"] and not self.settings["engine_off"]:
             QTimer.singleShot(2000, self.start_engine)
+        QTimer.singleShot(4000, self._start_others)
+        if self.settings["global_shortcuts"]:
+            self.shortcuts.start()
         if not hidden or page:
             self.show_page(page)
         self.app.aboutToQuit.connect(self._about_to_quit)
@@ -142,7 +155,7 @@ class Context(QObject):
     def sync_log(self) -> synclog.SyncLog | None:
         """The running picture of what the daemon logs. One instance, shared by everything."""
         d = self.sync_dir()
-        if not d or not os.path.isdir(d):
+        if not d or not os.path.isdir(d) or self.daemon.by_engine:
             return None
         if self._synclog is None or self._synclog_dir != d:
             try:
@@ -409,7 +422,7 @@ class Context(QObject):
         self._last_notice = title
         icon = {"error": QSystemTrayIcon.Critical, "warn": QSystemTrayIcon.Warning}.get(
             kind, QSystemTrayIcon.Information)
-        self.tray.showMessage(title, msg, icon, 6000)
+        self.tray.showMessage(i18n.t(title), i18n.t(msg), icon, 6000)
 
     # --------------------------------------------------------------- daemon
     def _on_status(self, st: S.DaemonStatus):
@@ -490,7 +503,7 @@ class Context(QObject):
         if st in S.ACTIVE_STATES or st == S.STARTING:
             self.daemon.stop()
         else:
-            if not self.signed_in():
+            if not self.daemon.by_engine and not self.signed_in():
                 self.login()
                 return
             self.daemon.start()
@@ -512,6 +525,8 @@ class Context(QObject):
     def sync_dir(self) -> str:
         if self.daemon.status.path:
             return self.daemon.status.path
+        if self.daemon.by_engine:
+            return self.daemon.engine.config().local
         return os.path.expanduser(self.load_ydconfig().dir)
 
     def signed_in(self) -> bool:
@@ -613,6 +628,10 @@ class Context(QObject):
         w.raise_()
         w.activateWindow()
 
+    def _global_key(self, key: str):
+        {"sync": self.daemon.sync, "toggle": self.toggle_daemon, "window": self.toggle_window,
+         "folder": self.open_sync_folder}.get(key, lambda: None)()
+
     def toggle_window(self):
         if self.window.isVisible() and self.window.isActiveWindow():
             self.window.close()
@@ -645,6 +664,9 @@ class Context(QObject):
             err = self.keep_daemon_off() if cmd == "daemon-off" else self.turn_daemon_on()
             if err:
                 self.notify("Yandex Disk", err, "warn", force=True)
+        elif cmd == "account":
+            if arg != self.account:
+                self.switch_account(arg)
         elif cmd == "fm":
             from . import filemanager
             self.file_action(*filemanager.decode(arg))
@@ -672,6 +694,8 @@ class Context(QObject):
             if err:
                 self.notify("Yandex Disk", err, "warn", force=True)
         elif action == "exclude":
+            if self.daemon.by_engine:
+                return self._exclude_from_engine(inside)
             cfg = self.load_ydconfig()
             rels = [r for r in (fm.rel_in(base, p) for p in inside if os.path.isdir(p))
                     if r and r not in cfg.exclude_dirs]
@@ -685,6 +709,118 @@ class Context(QObject):
                 return
             cfg.exclude_dirs += rels
             self.save_ydconfig(cfg)
+
+    # -------------------------------------------------------------- the engine
+    def _exclude_from_engine(self, paths: list[str]):
+        from . import filemanager as fm
+        cfg = self.daemon.engine.config()
+        rels = [r for r in (fm.rel_in(cfg.local, p) for p in paths) if r and r not in cfg.exclude]
+        if rels and QMessageBox.question(
+                None, "Do not sync this folder", "Stop syncing " + ", ".join(rels) + "?\n\nThe folder stays on "
+                "Yandex Disk and on this computer, but changes are no longer synced.") == QMessageBox.Yes:
+            self.set_engine_excludes(cfg.exclude + rels)
+
+    def engine_shares_folder(self) -> bool:
+        """The engine works on the folder that Yandex's daemon used."""
+        if not engine_link.ready():
+            return False
+        cfg = engine_link.mod("store").Config.load()
+        return bool(cfg.local) and engine_link.mod("engine").shared_with_daemon(Path(cfg.local).resolve())
+
+    def set_engine_excludes(self, paths: list[str]) -> None:
+        """What the engine leaves out. On the daemon's own folder its settings get the folders too, so that
+        both lists stay the same and turning the daemon on again brings nothing back."""
+        store = engine_link.mod("store")
+        cfg = store.Config.load()
+        cfg.put("exclude", list(paths))
+        cfg.save()
+        store.send("reload")
+        if self.engine_shares_folder():
+            yd = self.load_ydconfig()
+            private = engine_link.mod("engine").PRIVATE
+            head = store.clean_rel(cfg.remote)
+            mine = [f"{head}/{p}" if head else p for p in cfg.exclude]
+            keep = [d for d in yd.exclude_dirs if d == private or (head and not d.startswith(head + "/"))]
+            dirs = [p for p in mine if not os.path.isfile(os.path.join(os.path.expanduser(yd.dir), p))]
+            yd.exclude_dirs = list(dict.fromkeys([*dirs, *keep, private]))
+            ydconfig.save(yd)
+        self.settingChanged.emit("excludes", None)
+
+    def push_to_engine(self, cfg: ydconfig.YDConfig, was: list[str] | None = None) -> None:
+        """The daemon's proxy and left-out folders apply to the engine as well."""
+        if not engine_link.ready():
+            return
+        store = engine_link.mod("store")
+        eng = store.Config.load()
+        if cfg.proxy.mode == "manual" and proxy_url(cfg.proxy) == "auto":
+            self.log("warn", "The app's own engine cannot use a SOCKS proxy; its proxy setting was left as it was")
+        else:
+            eng.put("proxy", proxy_url(cfg.proxy))
+        if was is not None and eng.local:
+            head = store.clean_rel(eng.remote)
+
+            def inside(dirs):
+                dirs = [store.clean_rel(d) for d in dirs if d != engine_link.mod("engine").PRIVATE]
+                return [d[len(head) + 1:] for d in dirs if d.startswith(head + "/")] if head else dirs
+            new, old = inside(cfg.exclude_dirs), inside(was)
+            eng.put("exclude", [p for p in eng.exclude if p not in old or p in new] + new)
+        eng.save()
+        store.send("reload")
+
+    # -------------------------------------------------------------- accounts
+    def switch_account(self, name: str) -> None:
+        profiles.use(name)
+        self.log("info", f"Switching to {profiles.title(name)}")
+        self.relaunch("--account", name or "default")
+
+    def add_account(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self.window, "Add an account", "A short name for the account, for example work.\n"
+                                        "It gets its own Yandex Disk folder, its own sign-in and its own settings.")
+        name = name.strip().lower()
+        if not ok or not name:
+            return
+        try:
+            cfg = profiles.add(name)
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self.window, "Add an account", str(e))
+            return
+        self.log("info", f"Added the account {name}, settings in {cfg}")
+        if QMessageBox.question(self.window, "Add an account", f"The account {name} is ready. Its files go to "
+                                f"{ydconfig.load(cfg).dir}.\n\nSwitch to it now and sign in?") == QMessageBox.Yes:
+            self.switch_account(name)
+        elif self.tray:
+            self.tray.rebuild()
+
+    def remove_account(self, name: str) -> None:
+        if QMessageBox.question(self.window, "Remove the account", f"Remove {name} from this app? Its sync is stopped. "
+                                "Its files stay in their folder and on Yandex Disk, and its settings are moved aside."
+                                ) != QMessageBox.Yes:
+            return
+        import subprocess
+        for args in (["stop"], ["engine", "stop"]):
+            subprocess.run(profiles.command("--account", name, *args), capture_output=True, timeout=60)
+        self.log("info", f"Removed the account {name}; its settings are in {profiles.remove(name)}")
+
+    def relaunch(self, *args: str) -> None:
+        """Start a fresh copy once this one has quit; it holds the single-instance lock."""
+        from PySide6.QtCore import QProcess
+        cmd = profiles.command(*args)
+        if sys.platform == "win32" or not os.path.exists("/bin/sh"):
+            code = "import subprocess,sys,time;time.sleep(1.5);subprocess.Popen(sys.argv[1:])"
+            QProcess.startDetached(sys.executable, ["-c", code, *cmd])
+        else:                                     # no program of ours may be needed while an AppImage unmounts
+            QProcess.startDetached("/bin/sh", ["-c", 'sleep 1.5; exec "$@"', "sh", *cmd])
+        self.settings.data["confirm_quit"] = False    # not saved: the question was answered by the click
+        self.quit(stop_daemon=False)
+
+    def _start_others(self):
+        """The other accounts keep syncing next to the one that is shown."""
+        from PySide6.QtCore import QProcess
+        for name in profiles.names():
+            if name != self.account:
+                program, *args = profiles.command("--account", name or "default", "background")
+                QProcess.startDetached(program, args)
 
     def keep_daemon_off(self) -> str:
         """Stop Yandex's daemon and everything that would start it again. Returns an error text or ''."""
@@ -707,6 +843,15 @@ class Context(QObject):
 
     def turn_daemon_on(self) -> str:
         """Undo keep_daemon_off: everything is as it was before."""
+        if self.engine_shares_folder():
+            # two engines on the same files would undo each other's work: the app's own one steps back
+            if not engine_link.mod("cli").stop(10):
+                return "The app's own engine works on this folder and did not stop yet. Try again in a moment."
+            sv = engine_link.mod("service")
+            if sv.enabled():
+                sv.disable()
+            self.settings.set("engine_autostart", False)
+            self.log("info", "yandexdisk-engine gave the Yandex Disk folder back to Yandex's daemon")
         was = self.settings["daemon_off"] or {}
         self.settings.set("daemon_off", {})
         self.settings.set("start_daemon_on_launch", bool(was.get("launch", True)))
@@ -720,9 +865,10 @@ class Context(QObject):
 
     def start_engine(self) -> str:
         """Start yandexdisk-engine in the background. Returns an error text, or ''."""
-        from . import engine_link
         if not engine_link.version():
             return "yandexdisk-engine is not installed."
+        if not engine_link.ready():
+            return "This engine is older than the app. Update it on the Sync engine page."
         eng, store = engine_link.mod("engine"), engine_link.mod("store")
         if store.running():
             return ""
@@ -730,6 +876,12 @@ class Context(QObject):
             if not engine_link.mod("auth").signed_in():
                 return "The engine is not signed in yet."
             cfg = store.Config.load()
+            yd = self.load_ydconfig()
+            if yd.exists and yd.proxy.mode == "manual" and proxy_url(yd.proxy) == "auto":
+                return "The engine cannot use a SOCKS proxy. Change it on the Network page."
+            if yd.exists and cfg.proxy != proxy_url(yd.proxy):
+                cfg.put("proxy", proxy_url(yd.proxy))
+                cfg.save()
             eng.check_pair(cfg.local, cfg.remote)
             engine_link.mod("cli").start()
         except (eng.Refused, OSError) as e:
@@ -753,6 +905,7 @@ class Context(QObject):
     def _about_to_quit(self):
         if self.window:
             self.settings.set("window_geometry", bytes(self.window.saveGeometry().toBase64()).decode())
+        self.shortcuts.stop()
         self.healer.shutdown()
         self.daemon.stop_polling()
         if self.tray:
@@ -770,13 +923,10 @@ def run_gui(hidden: bool = False, page: str | None = None) -> int:
 
     if send_to_running(f"show:{page or ''}" if (page or not hidden) else "noop"):
         return 0
-    import fcntl
-    from .settings import STATE_DIR
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock = open(STATE_DIR / "app.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    from .locks import lock_file
+    profiles.root_state().mkdir(parents=True, exist_ok=True)
+    lock = open(profiles.root_state() / "app.lock", "a+")
+    if not lock_file(lock):
         print("yandexdisk is already running.", file=sys.stderr)
         return 0
     app._yd_lock = lock
@@ -784,6 +934,7 @@ def run_gui(hidden: bool = False, page: str | None = None) -> int:
     server = QLocalServer()
     server.listen(SERVER_NAME)
 
+    i18n.install(Settings()["language"], app)
     ctx = Context(app)
 
     def on_conn():

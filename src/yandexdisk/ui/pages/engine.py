@@ -7,13 +7,15 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
-                               QHeaderView, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QSpinBox,
+from PySide6.QtWidgets import (QListWidgetItem, QAbstractItemView, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                               QHeaderView, QLineEdit, QListWidget, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QSpinBox,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ... import __version__, diagnostics, engine_link, icons, packages, service
 from ...status import format_size
+from ...i18n import t
 from ...updater import newer
+from ..folders import FolderTree, PreviewDialog
 from ..profile import ConnectDialog
 from ..widgets import Page, StatusDot, ago, button, label, row
 
@@ -57,6 +59,7 @@ class EngineLogin(ConnectDialog):
 
 class _Bridge(QObject):
     setup = Signal(bool, str)
+    preview = Signal(object)
 
 
 class Job(QObject):
@@ -124,8 +127,8 @@ class EnginePage(Page):
     key = "engine"
     title = "Sync engine"
     lead = ("The program that moves the files. Yandex's daemon keeps your Yandex Disk folder in sync. The app's own "
-            "engine always sends changed files whole, so the server has no difference to refuse. It is new: try it "
-            "on a folder of its own first.")
+            "engine always sends changed files whole, so the server has no difference to refuse. It can sync one "
+            "folder, or take the place of the daemon.")
     icon_name = "sync"
 
     def build(self):
@@ -133,8 +136,10 @@ class EnginePage(Page):
         self._events_at = None
         self.bridge = _Bridge()
         self.bridge.setup.connect(self._setup_done)
+        self.bridge.preview.connect(self._previewed)
         self._ways: dict[str, str] = {}
         self._own_login = False
+        self._previewing = False
         self._binary = ""
 
         # ---- the two engines
@@ -217,27 +222,43 @@ class EnginePage(Page):
         o.addWidget(self.held)
 
         # ---- setting it up
-        self.sect(o, "1. Sign in", "The engine uses an app of yours, registered at oauth.yandex.com with the "
-                  "permissions cloud_api:disk.info, cloud_api:disk.read and cloud_api:disk.write.")
+        self.sect(o, "1. Sign in", "")
+        self.guide = label(
+            "The engine signs in with two codes from an app that you register at Yandex once. They are not your "
+            "Yandex name and password; never type those here.\n"
+            "1. Register an app at oauth.yandex.com: any name, type “For API access or debugging”. A request to "
+            "verify the account with Gosuslugi can be ignored.\n"
+            "2. Give it the permissions cloud_api:disk.info, cloud_api:disk.read and cloud_api:disk.write.\n"
+            "3. Copy ClientID and Client secret from the page of the app into the fields below.\n"
+            "4. Press Sign in and type the short code on the page that opens.", "Muted", wrap=True, select=True)
+        o.addWidget(self.guide)
         self.e_id, self.e_secret = QLineEdit(), QLineEdit()
-        self.e_id.setPlaceholderText("Client ID")
-        self.e_secret.setPlaceholderText("Client secret")
+        self.e_id.setPlaceholderText("ClientID, 32 letters and digits")
+        self.e_secret.setPlaceholderText("Client secret, 32 letters and digits")
         self.e_secret.setEchoMode(QLineEdit.Password)
-        b_reg = button("Register an app", "external")
+        b_reg = self.b_reg = button("Register an app", "external")
         b_reg.clicked.connect(lambda: ctx.open_url("https://oauth.yandex.com/client/new"))
         self.b_login = button("Sign in", "key", "Primary")
         self.b_login.clicked.connect(self._login)
         self.b_logout = button("Sign out")
         self.b_logout.clicked.connect(self._logout)
-        lay = row(self.e_id, self.e_secret, self.b_login, self.b_logout, b_reg, stretch_last=True)
+        lay = row(self.e_id, self.e_secret, stretch_last=True)
         lay.setStretch(0, 1)
         lay.setStretch(1, 1)
         o.addLayout(lay)
+        o.addLayout(row(self.b_login, b_reg, self.b_logout))
         self.login_text = label("", "Muted", wrap=True)
         o.addWidget(self.login_text)
 
-        self.sect(o, "2. Choose the folders", "Everything in the one is kept in the other. Pick a folder outside "
-                  "the one that Yandex's daemon syncs.")
+        self.sect(o, "2. Choose the folders", "The first is a folder on this computer, the second one on Yandex "
+                  "Disk; / is the whole disk. Everything in the one is kept in the other.")
+        self.b_whole = button("Everything, in my Yandex Disk folder", "folder",
+                              tip="The engine takes the place of Yandex's daemon in the folder you have already. "
+                                  "Files that are there are not downloaded again.")
+        self.b_whole.clicked.connect(self._pick_whole)
+        self.b_test = button("Only a test folder", "folder", tip="A new folder, apart from all your files")
+        self.b_test.clicked.connect(self._pick_test)
+        o.addLayout(row(self.b_whole, self.b_test))
         self.e_local, self.e_remote = QLineEdit(), QLineEdit()
         self.e_local.setPlaceholderText("Folder on this computer")
         self.e_remote.setPlaceholderText("Folder on Yandex Disk")
@@ -251,8 +272,29 @@ class EnginePage(Page):
         o.addLayout(lay)
         self.setup_text = label("", "Muted", wrap=True, select=True)
         o.addWidget(self.setup_text)
+        self.b_preview = button("Show what the next sync does", "search",
+                                tip="Compares both sides and lists every file. Changes nothing.")
+        self.b_preview.clicked.connect(self._preview)
+        o.addLayout(row(self.b_preview))
 
-        self.sect(o, "3. Fine-tune", "Changes apply at once, also to a running engine.")
+        self.sect(o, "3. What is left out", "Folders that are not synced, by their place in the synced folder. They "
+                  "stay on Yandex Disk and on this computer as they are.")
+        self.left = QListWidget()
+        self.left.setMaximumHeight(150)
+        self.left.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        o.addWidget(self.left)
+        self.b_tree = button("Choose folders", "folder", "Primary")
+        self.b_tree.clicked.connect(self._choose)
+        self.b_back = button("Sync the selected again", "restart")
+        self.b_back.clicked.connect(self._sync_again)
+        self.b_import = button("Take the list of Yandex's daemon", "copy",
+                               tip="Adds the folders that are left out in the settings of Yandex's daemon")
+        self.b_import.clicked.connect(self._import)
+        o.addLayout(row(self.b_tree, self.b_back, self.b_import))
+        self.left_text = label("", "Muted", wrap=True)
+        o.addWidget(self.left_text)
+
+        self.sect(o, "4. Fine-tune", "Changes apply at once, also to a running engine.")
         form = QGridLayout()
         form.setHorizontalSpacing(12)
         form.setVerticalSpacing(8)
@@ -264,6 +306,7 @@ class EnginePage(Page):
                 ("transfers", "Files moving at the same time", QSpinBox, 1, 16, ""),
                 ("max_deletes", "Ask me when more files than this would be deleted", QSpinBox, 0, 100000, ""),
                 ("max_delete_share", "and they are more than this share of all files", QDoubleSpinBox, 0, 100, " %"),
+                ("full_seconds", "Compare everything afresh at least every", QDoubleSpinBox, 30, 86400, " s"),
                 ("trash_days", "Keep replaced and deleted files here for", QSpinBox, 1, 3650, " days")]):
             box = kind()
             box.setRange(low, high)
@@ -359,15 +402,19 @@ class EnginePage(Page):
         st, sv, s = ctx.daemon.status, ctx.service_state, ctx.settings
         have, off, busy = bool(self._binary), bool(s["daemon_off"]), c.job.running
         why = "" if have else packages.daemon_possible()
-        c.dot.set_color(GOOD if have and st.running else OFF)
+        instead = ctx.daemon.by_engine            # then the state is that of the app's own engine
+        runs = st.running and not instead
+        c.dot.set_color(GOOD if have and runs else OFF)
         if not have:
             c.text.setText(why or "Not installed. The app's own engine works without it.")
-        elif off and not st.running:
+        elif instead:
+            c.text.setText("Off. The app's own engine works in its place.")
+        elif off and not runs:
             c.text.setText("Off, and nothing starts it again.")
         else:
             c.text.setText(f"{st.title}. Syncs {ctx.sync_dir() or 'your Yandex Disk folder'}.")
-        c.start.setVisible(have and not st.running and not off)
-        c.stop.setVisible(have and st.running)
+        c.start.setVisible(have and not runs and not off and not instead)
+        c.stop.setVisible(have and runs)
         c.off.setVisible(have and not off)
         c.on.setVisible(have and off)
         c.login.setChecked(sv.installed and sv.enabled)
@@ -386,7 +433,7 @@ class EnginePage(Page):
         self.cb_linger.setChecked(sv.linger)
 
     def _fill_forms(self):
-        if not self._version:
+        if not self._version or not engine_link.ready():
             return
         store, auth = engine_link.mod("store"), engine_link.mod("auth")
         cid, secret = auth.client()
@@ -402,12 +449,25 @@ class EnginePage(Page):
             box.setValue(getattr(cfg, key) * (100 if key == "max_delete_share" else 1))
             box.blockSignals(False)
         self.ignore.setPlainText("\n".join(cfg.ignore))
+        self._show_left(cfg)
+
+    def _show_left(self, cfg=None):
+        cfg = cfg or engine_link.mod("store").Config.load()
+        self.left.clear()
+        for p in cfg.exclude:
+            self.left.addItem(QListWidgetItem(icons.icon("exclude", "#8D95A3"), p))
+        theirs = [d for d in engine_link.mod("engine").daemon_excludes(cfg.remote) if d not in cfg.exclude]
+        self.b_import.setVisible(bool(theirs))
+        self.left_text.setText("" if cfg.exclude else "Nothing is left out: every folder is synced.")
+        if theirs:
+            self.left_text.setText("Yandex's daemon also leaves out: " + ", ".join(theirs))
 
     def refresh(self):
         self._engines()
         c, busy = self.me, self.me.job.running
         have, off = bool(self._version), bool(self.ctx.settings["engine_off"])
-        self.own.setVisible(have and not busy)
+        old = have and not engine_link.ready()
+        self.own.setVisible(have and not busy and not old)
         c.install.setVisible(not have)
         c.remove.setVisible(have)
         c.update_b.setVisible(have and newer(__version__, self._version))
@@ -425,6 +485,13 @@ class EnginePage(Page):
             c.start.hide()
             c.stop.hide()
             c.text.setText("Working on it…" if busy else "Not installed. It is a small separate program.")
+            return
+        if old:
+            c.dot.set_color(WARN)
+            c.start.hide()
+            c.stop.hide()
+            c.text.setText(f"Version {self._version} is installed. This app needs a newer one: press Update. Sign-in and "
+                           "folders stay as they are.")
             return
         store, auth = engine_link.mod("store"), engine_link.mod("auth")
         self._st = st = store.read_status()
@@ -448,7 +515,15 @@ class EnginePage(Page):
         self.b_reset.setEnabled(not on and bool(cfg.local))
         self.b_pause.setText("Resume" if st["state"] == "paused" else "Pause")
         self.b_setup.setEnabled(signed and not on)
-        self.login_text.setText("Signed in." if signed else "Not signed in yet.")
+        self.guide.setVisible(not signed)
+        for b in (self.e_id, self.e_secret, self.b_login):
+            b.setVisible(not signed)
+        self.b_reg.setVisible(not signed)
+        self.b_tree.setEnabled(ready)
+        self.b_preview.setEnabled(ready and not self._previewing)
+        self.b_whole.setEnabled(signed and not on)
+        self.b_test.setEnabled(signed and not on)
+        self.login_text.setText("Signed in." if signed else getattr(self, "_login_note", "") or "Not signed in yet.")
         text = st.get("message", "")
         if not ready and not on:
             text = "Sign in and choose the folders to start."
@@ -499,11 +574,11 @@ class EnginePage(Page):
             when = QTableWidgetItem(time.strftime("%H:%M:%S", time.localtime(ev["t"])))
             when.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev["t"])))
             self.table.setItem(r, 0, when)
-            self.table.setItem(r, 1, QTableWidgetItem(icons.icon(ic, color), text))
+            self.table.setItem(r, 1, QTableWidgetItem(icons.icon(ic, color), t(text)))
             it = QTableWidgetItem(ev["path"])
             it.setToolTip(ev["path"])
             self.table.setItem(r, 2, it)
-            note = QTableWidgetItem(ev["note"])
+            note = QTableWidgetItem(t(ev["note"]))
             note.setToolTip(ev["note"])
             self.table.setItem(r, 3, note)
 
@@ -663,9 +738,12 @@ class EnginePage(Page):
 
     def _login(self):
         cid, secret = self.e_id.text().strip(), self.e_secret.text().strip()
-        if not cid or not secret:
-            self.login_text.setText("Enter the client ID and the client secret of your app.")
+        wrong = engine_link.mod("auth").look_at(cid, secret)
+        if wrong:
+            self._login_note = wrong
+            self.login_text.setText(wrong)
             return
+        self._login_note = ""
         EngineLogin(self.ctx, cid, secret, self).exec()
         self.refresh()
 
@@ -676,12 +754,25 @@ class EnginePage(Page):
 
     def _setup(self):
         local, remote = self.e_local.text().strip(), self.e_remote.text().strip()
+        eng, api = engine_link.mod("engine"), engine_link.mod("api")
+        shared = bool(local) and eng.shared_with_daemon(Path(local).expanduser().resolve())
+        if shared and not self.ctx.settings["daemon_off"] and self._binary:
+            if QMessageBox.question(
+                    self, "Take the place of Yandex's daemon", f"{local} belongs to Yandex's daemon now. The engine can "
+                    "take it over: the daemon is stopped and kept off, your files stay where they are, and the folders "
+                    "the daemon leaves out stay left out.\n\nFiles that differ on both sides are taken from the side "
+                    "that changed them last; the other version goes to the engine's trash in that folder.\n\nYou can "
+                    "give the folder back at any time with Turn back on.") != QMessageBox.Yes:
+                return
+            self.yd.say(self.ctx.keep_daemon_off() or "")
         self.b_setup.setEnabled(False)
         self.setup_text.setText("Checking both folders…")
 
         def work():
-            eng, api = engine_link.mod("engine"), engine_link.mod("api")
             try:
+                end = time.time() + 40
+                while shared and eng.daemon_running() and time.time() < end:
+                    time.sleep(0.5)               # it finishes what it is doing
                 cfg = eng.setup(local, remote, api.Client())
                 self.bridge.setup.emit(True, f"{cfg.local} and {cfg.remote} on Yandex Disk belong together now. "
                                              "Press Start.")
@@ -691,7 +782,74 @@ class EnginePage(Page):
 
     def _setup_done(self, ok: bool, msg: str):
         self.setup_text.setText(msg)
+        if ok:
+            self.ctx.push_to_engine(self.ctx.load_ydconfig())
+            cfg = engine_link.mod("store").Config.load()
+            self.ctx.set_engine_excludes(cfg.exclude)
+            self._fill_forms()
+            self.ctx.daemon.refresh()
         self.refresh()
+
+    def _pick_whole(self):
+        d = engine_link.mod("engine").daemon_dir()
+        self.e_local.setText(str(d) if d else str(Path.home() / "Yandex.Disk"))
+        self.e_remote.setText("/")
+        self.setup_text.setText("Press Save to use these folders. Nothing is synced before you press Start.")
+
+    def _pick_test(self):
+        store = engine_link.mod("store")
+        self.e_local.setText(str(Path.home() / "YandexDisk-Engine-Test"))
+        self.e_remote.setText(store.DEFAULT_REMOTE)
+        self.setup_text.setText("Press Save to use these folders. Nothing is synced before you press Start.")
+
+    # what is left out
+    def _choose(self):
+        cfg = engine_link.mod("store").Config.load()
+        dlg = FolderTree(self.ctx, cfg.remote, cfg.exclude, self)
+        if dlg.exec():
+            self.ctx.set_engine_excludes(sorted(dlg.excluded))
+            self._show_left()
+
+    def _sync_again(self):
+        gone = {i.text() for i in self.left.selectedItems()}
+        cfg = engine_link.mod("store").Config.load()
+        if gone:
+            self.ctx.set_engine_excludes([p for p in cfg.exclude if p not in gone])
+            self._show_left()
+
+    def _import(self):
+        store, eng = engine_link.mod("store"), engine_link.mod("engine")
+        cfg = store.Config.load()
+        eng.take_excludes(cfg, cfg.remote)
+        cfg.save()
+        self.ctx.set_engine_excludes(cfg.exclude)
+        self._fill_forms()
+
+    def _preview(self):
+        self._previewing = True
+        self.b_preview.setEnabled(False)
+        self.setup_text.setText("Comparing both sides. This reads every file once and can take a while…")
+
+        def work():
+            eng = engine_link.mod("engine")
+            try:
+                e = eng.Engine()
+                e.report = lambda *_, **__: None
+                try:
+                    res = e.preview()
+                finally:
+                    e.close()
+            except Exception as err:              # noqa: BLE001 - shown to the person
+                res = str(err)
+            self.bridge.preview.emit(res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _previewed(self, res):
+        self._previewing = False
+        self.setup_text.setText(res if isinstance(res, str) else "")
+        self.refresh()
+        if not isinstance(res, str):
+            PreviewDialog(res, self).exec()
 
     def _start(self):
         self.me.say(self.ctx.start_engine())

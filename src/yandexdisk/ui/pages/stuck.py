@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFrame, QHBoxLayout
                                QVBoxLayout)
 
 from ... import heal, icons, synclog
+from ...i18n import t
 from ..widgets import Page, ago, button, label, row
 
 OK, WARN, ERR, MUTED = "#2FB487", "#E0A526", "#EE5A5E", "#8D95A3"
@@ -199,17 +200,17 @@ class StuckPage(Page):
                             + ("" if sf.exists else "\nNot on this computer"))
             self.table.setItem(r, 0, name)
             said = (f"HTTP {sf.http}" if sf.http else sf.reason or "Upload failed") + (", delta" if sf.delta else "")
-            it = QTableWidgetItem(said)
+            it = QTableWidgetItem(t(said))
             it.setToolTip(heal.explain(sf.http, sf.delta, sf.reason))
             self.table.setItem(r, 1, it)
             self.table.setItem(r, 2, QTableWidgetItem(f"{sf.attempts}×" if sf.attempts else "—"))
-            when = QTableWidgetItem(ago(sf.last_seen) if sf.last_seen else "—")
+            when = QTableWidgetItem(t(ago(sf.last_seen)) if sf.last_seen else "—")
             if sf.last_seen:
                 when.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(sf.last_seen)))
             self.table.setItem(r, 3, when)
             will, why = ctx.auto_state(sf)
             auto = "Off" if not ctx.settings["auto_repair"] else ("In a moment" if will else why)
-            self.table.setItem(r, 4, QTableWidgetItem(auto))
+            self.table.setItem(r, 4, QTableWidgetItem(t(auto)))
             rb = button("Repair", "upload")
             rb.setMinimumWidth(104)
             rb.setEnabled(sf.exists and not busy)
@@ -340,20 +341,20 @@ class StuckPage(Page):
         self.f_title.setText(f"{rel}  ({'on this computer' if exists else 'not on this computer right now'})")
         self.conv.setRowCount(max(len(events), 1))
         for r, ev in enumerate(reversed(events)):
-            t = QTableWidgetItem(time.strftime("%H:%M:%S", time.localtime(ev.when)) if ev.when else "—")
+            at = QTableWidgetItem(time.strftime("%H:%M:%S", time.localtime(ev.when)) if ev.when else "—")
             if ev.when:
-                t.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev.when)))
+                at.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev.when)))
             good = ev.code.startswith("2")
             name = {"request": "upload", "result": "check" if good else "fail", "error": "fail",
                     "retry": "restart"}.get(ev.kind, "info")
             color = {"result": OK if good else ERR, "error": ERR, "retry": WARN}.get(ev.kind, MUTED)
-            what = QTableWidgetItem(icons.icon(name, color), ev.text)
+            what = QTableWidgetItem(icons.icon(name, color), t(ev.text))
             what.setToolTip(ev.raw)
-            self.conv.setItem(r, 0, t)
+            self.conv.setItem(r, 0, at)
             self.conv.setItem(r, 1, what)
             self.conv.setItem(r, 2, QTableWidgetItem(ev.code or ""))
         if not events:
-            empty = QTableWidgetItem("The recent part of the daemon's log has nothing about this file.")
+            empty = QTableWidgetItem(t("The recent part of the daemon's log has nothing about this file."))
             empty.setFlags(Qt.NoItemFlags)
             self.conv.setItem(0, 0, QTableWidgetItem(""))
             self.conv.setItem(0, 1, empty)
@@ -379,7 +380,7 @@ class StuckPage(Page):
             self.unread.setItem(r, 0, it)
             self.unread.setItem(r, 1, QTableWidgetItem(u.message))
             self.unread.setItem(r, 2, QTableWidgetItem(str(u.count)))
-            self.unread.setItem(r, 3, QTableWidgetItem(u.local))
+            self.unread.setItem(r, 3, QTableWidgetItem(t(u.local)))
         for w in self._unread_widgets:
             w.setVisible(bool(found))
         if found:
@@ -458,10 +459,10 @@ class StuckPage(Page):
             it.setData(Qt.UserRole, j.rel)
             it.setToolTip(j.rel)
             self.jobs.setItem(r, 0, it)
-            d = QTableWidgetItem(j.text)
+            d = QTableWidgetItem(t(j.text))
             d.setToolTip(j.text)
             self.jobs.setItem(r, 1, d)
-        text = "\n".join(f"{time.strftime('%H:%M:%S', time.localtime(ts))}  {t}" for ts, t in e.events)
+        text = "\n".join(f"{time.strftime('%H:%M:%S', time.localtime(ts))}  {t(what)}" for ts, what in e.events)
         if self.events.toPlainText() != text:
             self.events.setPlainText(text)
             self.events.verticalScrollBar().setValue(self.events.verticalScrollBar().maximum())

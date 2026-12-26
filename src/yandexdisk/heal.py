@@ -25,7 +25,6 @@ everything back the next time the app or the command line runs.
 from __future__ import annotations
 
 import errno
-import fcntl
 import filecmp
 import json
 import os
@@ -34,6 +33,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .locks import lock_file
 from . import settings as _settings
 from . import synclog
 
@@ -334,9 +334,7 @@ class _Lock:
     def acquire(self) -> bool:
         PARK_DIR.mkdir(parents=True, exist_ok=True)
         fh = open(PARK_DIR / "lock", "w")
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        if not lock_file(fh):
             fh.close()
             return False
         self.fh = fh
@@ -344,11 +342,8 @@ class _Lock:
 
     def release(self) -> None:
         if self.fh:
-            try:
-                fcntl.flock(self.fh, fcntl.LOCK_UN)
-            finally:
-                self.fh.close()
-                self.fh = None
+            self.fh.close()                       # closing gives the lock back
+            self.fh = None
 
 
 def pending() -> list[tuple[Session, list[str]]]:

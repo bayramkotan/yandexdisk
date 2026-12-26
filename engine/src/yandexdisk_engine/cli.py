@@ -66,8 +66,60 @@ def cmd_setup(a) -> int:
     if _need_login():
         return 1
     cfg = engine.setup(a.local, a.remote, api.Client())
-    print(f"{cfg.local}\n  is kept the same as\n{cfg.remote} on Yandex Disk")
+    print(f"{cfg.local}\n  is kept the same as\n{cfg.remote} on Yandex Disk"
+          + (" (the whole disk)" if cfg.remote == "/" else ""))
+    if cfg.exclude:
+        print("Left out: " + ", ".join(cfg.exclude))
+    print("See what the first sync would do with: yandexdisk-engine preview")
     print("Start with: yandexdisk-engine sync (once) or yandexdisk-engine start (keeps running)")
+    return 0
+
+
+def cmd_preview(a) -> int:
+    if _need_login():
+        return 1
+    e = engine.Engine()
+    e.report = lambda *_, **__: None              # a running engine keeps its own status
+    try:
+        out = e.preview()
+    finally:
+        e.close()
+    if a.json:
+        print(json.dumps(out, indent=1, ensure_ascii=False))
+        return 0
+    kinds: dict[str, list] = {}
+    for x in out["actions"]:
+        kinds.setdefault(x["do"], []).append(x)
+    print(f"{out['same']} files are the same on both sides already.")
+    for do, xs in kinds.items():
+        print(f"{do}: {len(xs)}, {size(sum(x['size'] for x in xs))}")
+        for x in xs[:a.lines]:
+            print(f"  {x['path']}")
+        if len(xs) > a.lines:
+            print(f"  and {len(xs) - a.lines} more")
+    for p, t in out["problems"].items():
+        print(f"not synced: {p}  ({t})")
+    print("Nothing was changed.")
+    return 0
+
+
+def cmd_exclude(a) -> int:
+    cfg = store.Config.load()
+    if a.action in ("add", "remove") and not a.paths:
+        print("Which paths?")
+        return 2
+    paths = [store.clean_rel(p) for p in a.paths]
+    if a.action == "add":
+        cfg.put("exclude", cfg.exclude + paths)
+    elif a.action == "remove":
+        cfg.put("exclude", [p for p in cfg.exclude if p not in paths])
+    elif a.action == "import":
+        new = engine.take_excludes(cfg, cfg.remote)
+        print(f"{len(new)} folders taken over from the settings of Yandex's daemon.")
+    if a.action != "list":
+        cfg.save()
+        store.send("reload")
+    print("\n".join(cfg.exclude) if cfg.exclude else "Nothing is left out by path.")
     return 0
 
 
@@ -93,7 +145,7 @@ def cmd_sync(a) -> int:
         for s in (signal.SIGINT, signal.SIGTERM):
             signal.signal(s, lambda *_: e.stop())
         t0 = time.time()
-        ok, _ = e.attempt()
+        ok, _ = e.attempt(True)
         print(e.status["message"])
         for ev in store.read_events():
             if ev["t"] >= t0:
@@ -135,7 +187,7 @@ def start_detached() -> None:
     log = store.state_dir() / "engine.out"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "wb") as out:
-        subprocess.Popen([sys.executable, "-m", "yandexdisk_engine", "run"], stdin=subprocess.DEVNULL,
+        subprocess.Popen([*service.command(), "run"], stdin=subprocess.DEVNULL,
                          stdout=out, stderr=out, env=env, **kw)
 
 
@@ -299,6 +351,7 @@ def cmd_log(a) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="yandexdisk-engine", description="Two-way folder sync for Yandex Disk "
                                  "over its REST API. Works alone or under the yandexdisk tray app.")
+    ap.add_argument("--account", metavar="NAME", help="use another account; every account is separate")
     ap.add_argument("--version", action="version", version=f"yandexdisk-engine {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
 
@@ -311,7 +364,13 @@ def main(argv: list[str] | None = None) -> int:
     p = add("setup", cmd_setup, "choose the two folders")
     p.add_argument("local", help="folder on this computer")
     p.add_argument("remote", nargs="?", default=store.DEFAULT_REMOTE,
-                   help=f"folder on Yandex Disk (default {store.DEFAULT_REMOTE})")
+                   help=f"folder on Yandex Disk, / for the whole disk (default {store.DEFAULT_REMOTE})")
+    p = add("preview", cmd_preview, "show what the next sync would do, without doing it")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("-n", "--lines", type=int, default=10, help="names to show of every kind")
+    p = add("exclude", cmd_exclude, "folders and files left out, by their path in the synced folder")
+    p.add_argument("action", choices=["list", "add", "remove", "import"], nargs="?", default="list")
+    p.add_argument("paths", nargs="*")
     add("sync", cmd_sync, "sync once and leave")
     add("run", cmd_run, "keep syncing in this terminal")
     add("start", cmd_start, "keep syncing in the background")
@@ -330,6 +389,11 @@ def main(argv: list[str] | None = None) -> int:
     add("log", cmd_log, "what was done").add_argument("-n", "--lines", type=int, default=50)
     a = ap.parse_args(argv)
     try:
+        if a.account is not None:
+            os.environ["YANDEXDISK_PROFILE"] = a.account
+            store.profile()
+            import importlib
+            importlib.reload(service)             # its unit carries the name of the account
         return a.func(a)
     except (engine.Refused, engine.Hold, auth.AuthError, api.ApiError, ValueError) as e:
         print(e)

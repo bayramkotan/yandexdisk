@@ -7,10 +7,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import ydconfig
+from . import profiles, ydconfig
 
-APP_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "yandexdisk"
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "yandexdisk"
+PROFILE = profiles.current()
+profiles.activate(PROFILE)                # the engine and every program started from here follow
+APP_DIR = profiles.app_dir(PROFILE)
+STATE_DIR = profiles.state_dir(PROFILE)
 SETTINGS_FILE = APP_DIR / "settings.json"
 HISTORY_FILE = STATE_DIR / "activity.json"
 PUBLISHED_FILE = STATE_DIR / "published.json"
@@ -18,12 +20,14 @@ LOG_FILE = STATE_DIR / "yandexdisk.log"
 
 DEFAULTS: dict[str, Any] = {
     "binary": "",                       # empty = find yandex-disk on PATH
-    "config_path": str(ydconfig.DEFAULT_CONFIG),
+    "config_path": str(profiles.daemon_config(PROFILE) if PROFILE else ydconfig.DEFAULT_CONFIG),
     "start_daemon_on_launch": True,
     "stop_daemon_on_quit": False,
     "poll_interval": 5,                 # seconds when idle
     "poll_interval_busy": 1.5,          # seconds while syncing
     "autostart": False,
+    "language": "system",               # system, en, or the name of a file in locale/
+    "global_shortcuts": False,          # through the desktop portal
     "theme": "system",                  # system | light | dark
     "tray_style": "color",              # color | mono-light | mono-dark
     "show_percent_in_tooltip": True,

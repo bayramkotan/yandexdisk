@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget, QListWi
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import icons
+from ..i18n import t
 from .pages.activity import ActivityPage, PublishedPage
 from .pages.overview import OverviewPage
 from .pages.stuck import StuckPage
@@ -89,7 +90,7 @@ class ControlCenter(QMainWindow):
         self._rows = {}
         for group, classes in GROUPS:
             if group:
-                head = QListWidgetItem(group)
+                head = QListWidgetItem(t(group))
                 head.setFlags(Qt.NoItemFlags)
                 head.setSizeHint(QSize(200, 34))
                 f = head.font()
@@ -100,7 +101,7 @@ class ControlCenter(QMainWindow):
                 page = cls(ctx)
                 self.pages[cls.key] = page
                 self.stack.addWidget(page)
-                it = QListWidgetItem(icons.icon(cls.icon_name, "#8D95A3", 18), cls.title)
+                it = QListWidgetItem(icons.icon(cls.icon_name, "#8D95A3", 18), t(cls.title))
                 it.setData(Qt.UserRole, cls.key)
                 it.setSizeHint(QSize(200, 34))
                 self.nav.addItem(it)

@@ -7,12 +7,13 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QFileDialog, QMenu, QSystemTrayIcon
 
-from .. import icons
+from .. import icons, profiles
 from .. import status as S
 from ..status import format_size
 
 SETTINGS_ENTRIES = [
     ("general", "General", "general"),
+    ("engine", "Sync engine", "sync"),
     ("service", "Background service", "restart"),
     ("account", "Account", "account"),
     ("folders", "Folders and sync mode", "folder"),
@@ -82,6 +83,8 @@ class Tray(QSystemTrayIcon):
         sm = m.addMenu(self._ic("general"), "Settings")
         for key, text, ic in SETTINGS_ENTRIES:
             self._act(sm, text, ic, lambda _=False, k=key: ctx.show_page(k))
+        self.accounts_menu = m.addMenu(self._ic("account"), "Accounts")
+        self._fill_accounts()
         self.a_dnd = QAction("Do not disturb", m)
         self.a_dnd.setCheckable(True)
         self.a_dnd.setChecked(bool(ctx.settings["do_not_disturb"]))
@@ -134,6 +137,17 @@ class Tray(QSystemTrayIcon):
         lm.addSeparator()
         self._act(lm, "Manage public links", "link", lambda: ctx.show_page("published"))
 
+    def _fill_accounts(self):
+        ctx, am = self.ctx, self.accounts_menu
+        am.clear()
+        for name in profiles.names():
+            a = self._act(am, profiles.title(name), "", lambda _=False, n=name: n != ctx.account
+                          and ctx.switch_account(n))
+            a.setCheckable(True)
+            a.setChecked(name == ctx.account)
+        am.addSeparator()
+        self._act(am, "Add an account…", "plus", lambda: (ctx.show_page("account"), ctx.add_account()))
+
     def _share_file(self):
         p, _ = QFileDialog.getOpenFileName(None, "Share a file", self.ctx.sync_dir())
         if p:
@@ -147,6 +161,7 @@ class Tray(QSystemTrayIcon):
     def _refresh_dynamic(self):
         self._fill_recent()
         self._fill_links()
+        self._fill_accounts()
         self.a_dnd.setChecked(bool(self.ctx.settings["do_not_disturb"]))
 
     def set_update(self, version: str):
@@ -193,6 +208,8 @@ class Tray(QSystemTrayIcon):
             self._anim.stop()
         self._set_icon(st)
         tip = f"Yandex Disk: {st.title}"
+        if self.ctx.account:
+            tip = f"{self.ctx.account}: {st.title}"
         if self.ctx.settings["show_percent_in_tooltip"] and st.state == S.BUSY and st.progress_pct is not None:
             tip += f" {st.progress_pct:.0f}%"
         if st.total:

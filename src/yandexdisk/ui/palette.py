@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QDialog, QLabel, QLin
                                QPushButton, QRadioButton, QScrollArea, QVBoxLayout)
 
 from .. import icons
+from ..i18n import t
 
 
 class Palette(QDialog):
@@ -45,12 +46,12 @@ class Palette(QDialog):
     def _collect(self) -> list[dict]:
         out = []
         for cmd in self.win.hub.entries():
-            label = f"{cmd.submenu} › {cmd.text}" if cmd.submenu else cmd.text
+            label = f"{t(cmd.submenu)} › {t(cmd.text)}" if cmd.submenu else t(cmd.text)
             state = ""
             if cmd.checkable and cmd.action is not None:
                 state = "on" if cmd.action.isChecked() else "off"
-            out.append({"text": label, "where": cmd.menu, "keys": cmd.shortcut, "icon": cmd.icon or "general",
-                        "hay": f"{label} {cmd.menu} {cmd.keywords}".lower(), "state": state,
+            out.append({"text": label, "where": t(cmd.menu), "keys": cmd.shortcut, "icon": cmd.icon or "general",
+                        "hay": f"{label} {cmd.text} {cmd.menu} {cmd.keywords}".lower(), "state": state,
                         "enabled": cmd.action.isEnabled() if cmd.action else True,
                         "run": cmd.action.trigger if cmd.action else cmd.run})
         seen = {o["text"].lower() for o in out}
@@ -69,8 +70,8 @@ class Palette(QDialog):
                 state = ""
                 if isinstance(w, (QCheckBox, QRadioButton)):
                     state = "on" if w.isChecked() else "off"
-                out.append({"text": text, "where": page.title, "keys": "", "icon": page.icon_name,
-                            "hay": f"{text} {page.title} {kind}".lower(), "state": state, "enabled": True,
+                out.append({"text": text, "where": t(page.title), "keys": "", "icon": page.icon_name,
+                            "hay": f"{text} {page.title} {t(page.title)} {kind}".lower(), "state": state, "enabled": True,
                             "run": (lambda k=key, wid=w: self._goto(k, wid))})
         return out
 

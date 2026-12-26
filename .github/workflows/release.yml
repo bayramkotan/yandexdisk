@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Qt runtime libraries
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 dbus
       - name: Install
         run: python -m pip install --upgrade pip && pip install ./engine ".[test]"
       - name: npm launcher syntax
@@ -41,6 +41,29 @@ jobs:
           pytest -q engine
           pytest -q
           python -c "import yandexdisk.app, yandexdisk.ui.window, yandexdisk.ui.tray, yandexdisk.ui.login"
+
+  # The engine and the app without Yandex's daemon. These systems are new: a failure here is shown, but
+  # does not hold back the release for Linux.
+  other-systems:
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install ./engine ".[test]"
+      - name: The app opens and shows every page
+        run: python tests/smoke.py
+      - name: Engine tests
+        run: python -m pytest -q engine
 
   build:
     needs: test
@@ -127,19 +150,129 @@ jobs:
             ${{ matrix.remove }}
             test ! -e /usr/bin/yandexdisk-engine'
 
+  appimage:
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - name: uv
+        run: python3 -m pip install uv
+      - name: Build the AppImage and start it once
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          sh packaging/appimage.sh appimage
+          (cd appimage && sha256sum *.AppImage > yandexdisk-appimage.sha256)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: appimage
+          path: appimage/
+
   packages-release:
-    needs: [distros, publish]
+    needs: [distros, publish, appimage]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: packages/
+      - uses: actions/download-artifact@v8
+        with:
+          name: appimage
+          path: packages/
       - name: Add the Linux packages to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.version || github.ref_name }}
         run: gh release upload "$TAG" packages/* --clobber --repo "${{ github.repository }}"
+
+  # Signed apt, dnf and pacman repositories on GitHub Pages. Runs once REPO_GPG_KEY is among the secrets.
+  repositories:
+    needs: packages-release
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    env:
+      HAS_KEY: ${{ secrets.REPO_GPG_KEY != '' }}
+    steps:
+      - name: Not set up yet
+        if: env.HAS_KEY != 'true'
+        run: echo "::notice::No REPO_GPG_KEY secret, so the package repositories were not published"
+      - uses: actions/checkout@v6
+        if: env.HAS_KEY == 'true'
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - uses: actions/download-artifact@v8
+        if: env.HAS_KEY == 'true'
+        with:
+          name: linux-packages
+          path: packages/
+      - name: Build and sign
+        if: env.HAS_KEY == 'true'
+        env:
+          REPO_GPG_KEY: ${{ secrets.REPO_GPG_KEY }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y rpm createrepo-c apt-utils dpkg-dev pacman-package-manager
+          printf '%s' "$REPO_GPG_KEY" | gpg --batch --import
+          sh packaging/repos.sh packages site "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+      - uses: actions/upload-pages-artifact@v4
+        if: env.HAS_KEY == 'true'
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+        if: env.HAS_KEY == 'true'
+
+  # The Arch User Repository. Runs once AUR_SSH_KEY is among the secrets.
+  aur:
+    needs: [publish, engine]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      HAS_KEY: ${{ secrets.AUR_SSH_KEY != '' }}
+    steps:
+      - name: Not set up yet
+        if: env.HAS_KEY != 'true'
+        run: echo "::notice::No AUR_SSH_KEY secret, so nothing was sent to the AUR"
+      - uses: actions/checkout@v6
+        if: env.HAS_KEY == 'true'
+        with:
+          ref: ${{ inputs.version || github.ref }}
+      - uses: actions/download-artifact@v8
+        if: env.HAS_KEY == 'true'
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@v8
+        if: env.HAS_KEY == 'true'
+        with:
+          name: dist-engine
+          path: dist-engine/
+      - name: Write the packages and send them
+        if: env.HAS_KEY == 'true'
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          python3 packaging/aur.py aur dist dist-engine
+          mkdir -p ~/.ssh && printf '%s\n' "$AUR_SSH_KEY" > ~/.ssh/aur && chmod 600 ~/.ssh/aur
+          # the host key that aur.archlinux.org publishes
+          echo "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          V=$(python3 -c "import re;print(re.search(r'__version__ = \"(.+?)\"', open('src/yandexdisk/__init__.py').read()).group(1))")
+          for name in yandexdisk-engine yandexdisk; do
+            git -c init.defaultBranch=master clone "ssh://aur@aur.archlinux.org/$name.git" "repo-$name"
+            cp "aur/$name/PKGBUILD" "aur/$name/.SRCINFO" "repo-$name/"
+            cd "repo-$name"
+            git add PKGBUILD .SRCINFO
+            git -c user.name="Bayram Kotan" -c user.email="bayramkotan@users.noreply.github.com" commit -m "$V" || true
+            git push origin HEAD:master
+            cd ..
+          done
 
   engine:
     needs: build

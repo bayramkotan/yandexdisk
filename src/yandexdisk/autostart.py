@@ -16,6 +16,9 @@ ICON = DATA_HOME / "icons" / "hicolor" / "scalable" / "apps" / "yandexdisk.svg"
 
 
 def _exec() -> str:
+    from .profiles import appimage
+    if appimage():
+        return appimage()
     exe = shutil.which("yandexdisk")
     return exe if exe else f"{sys.executable} -m yandexdisk"
 

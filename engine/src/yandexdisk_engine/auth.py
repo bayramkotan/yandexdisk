@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import platform
+import re
 import socket
 import threading
 import time
@@ -25,9 +26,10 @@ class AuthError(Exception):
 
 def _post(path: str, data: dict) -> dict:
     url = os.environ.get("YANDEXDISK_ENGINE_OAUTH", OAUTH).rstrip("/") + path
+    from . import api
     req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode())
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with api.opener(store.Config.load().proxy).open(req, timeout=20) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         try:
@@ -77,6 +79,20 @@ def signed_in() -> bool:
 def client() -> tuple[str, str]:
     d = store.read_json(_path(), {})
     return d.get("client_id", ""), d.get("client_secret", "")
+
+
+def look_at(client_id: str, client_secret: str) -> str:
+    """What is wrong with these two, in words, or "". Both are 32 letters and digits from the page of
+    the app at oauth.yandex.com; people type their Yandex name and password here instead."""
+    for what, v in (("Client ID", client_id), ("Client secret", client_secret)):
+        if not v:
+            return f"Paste the {what} of your app."
+        if not re.fullmatch(r"[0-9a-f]{32}", v):
+            return (f"This is not a {what}. It is a code of 32 letters and digits on the page of your app at "
+                    "oauth.yandex.com, not the name or password of your Yandex account.")
+    if client_id == client_secret:
+        return "The two codes are the same. The Client secret stands below the ClientID on the page of your app."
+    return ""
 
 
 def begin(client_id: str) -> dict:

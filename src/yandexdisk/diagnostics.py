@@ -67,6 +67,8 @@ FRONTENDS = ("yandex-disk-indicator", "yd-tools", "yandex-disk-gui")
 def scan_processes() -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     """Real yandex-disk daemons (argv[0] is the program) and other tray front ends."""
     daemons, frontends = [], []
+    if not os.path.isdir("/proc/self"):
+        return daemons, frontends                 # Yandex's daemon exists on Linux only
     uid = os.getuid()
     for d in Path("/proc").iterdir():
         if not d.name.isdigit():

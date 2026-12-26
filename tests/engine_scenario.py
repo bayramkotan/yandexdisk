@@ -23,6 +23,9 @@ from yandexdisk.app import Context  # noqa: E402
 from yandexdisk.ui.pages.engine import EnginePage  # noqa: E402
 
 theme.apply_font(app)
+if os.environ.get("UILANG"):
+    from yandexdisk import i18n
+    i18n.install(os.environ["UILANG"], app)
 ctx = Context(app)
 ctx.settings.data.update(start_daemon_on_launch=False, check_updates=False)
 ctx.notify = lambda *a, **k: None

@@ -8,7 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-UNIT = "yandexdisk-engine.service"
+from .store import profile
+
+UNIT = f"yandexdisk-engine-{profile()}.service" if profile() else "yandexdisk-engine.service"
 PACKAGED = Path("/usr/lib/systemd/user") / UNIT
 PACKAGE_LIB = Path("/usr/lib/yandexdisk-engine")
 NOT_READY, BUSY = 78, 75                       # run's exit codes that starting again will not change
@@ -25,6 +27,15 @@ def lib_dir() -> Path:
 def packaged() -> bool:
     """Does this very copy of the engine come from a .deb, .rpm or Arch package?"""
     return lib_dir() == PACKAGE_LIB and PACKAGED.is_file()
+
+
+def command() -> list[str]:
+    """How to start this engine again. From an AppImage it has to be the file itself: what is inside is
+    gone as soon as the program that opened it ends."""
+    img, mounted = os.environ.get("APPIMAGE", ""), os.environ.get("APPDIR", "")
+    if img and mounted and str(lib_dir()).startswith(str(Path(mounted).resolve())):
+        return [img, "engine"]
+    return [sys.executable, "-m", "yandexdisk_engine"]
 
 
 def _quote(arg: str) -> str:
@@ -66,13 +77,15 @@ def enable(now: bool = True) -> tuple[bool, str]:
     if not available():
         return False, "This system has no systemd user services. Start the engine together with the app instead."
     own = user_unit()
-    if packaged():
+    if packaged() and not profile():
         own.unlink(missing_ok=True)               # one left behind by a pip install would win over it
     else:
-        env = {} if "site-packages" in str(lib_dir()) or "dist-packages" in str(lib_dir()) \
+        env = {} if len(command()) == 2 or "site-packages" in str(lib_dir()) or "dist-packages" in str(lib_dir()) \
             else {"PYTHONPATH": str(lib_dir())}
+        if profile():
+            env["YANDEXDISK_PROFILE"] = profile()
         own.parent.mkdir(parents=True, exist_ok=True)
-        own.write_text(render([sys.executable, "-m", "yandexdisk_engine", "run"], env), encoding="utf-8")
+        own.write_text(render([*command(), "run"], env), encoding="utf-8")
     systemctl("daemon-reload")
     systemctl("reset-failed", UNIT)
     code, out = systemctl("enable", *(["--now"] if now else []), UNIT)
