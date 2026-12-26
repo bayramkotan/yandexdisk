@@ -189,8 +189,9 @@ def forget() -> None:
 
 
 def _sig(st: os.stat_result) -> str:
-    changed = 0 if sys.platform == "win32" else st.st_ctime_ns
-    return f"{st.st_size}:{st.st_mtime_ns}:{changed}:{st.st_ino}"
+    if sys.platform == "win32":                   # change time is creation time there, and the file number
+        return f"{st.st_size}:{st.st_mtime_ns}"   # depends on how one asks
+    return f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}"
 
 
 class _Reader:
@@ -317,7 +318,9 @@ class Engine:
                     self._unread[p] = "The name is not valid UTF-8"
                     continue
                 try:
-                    st = e.stat(follow_symlinks=False)
+                    # Windows answers a listing from the folder, where size and time can lag behind the file
+                    st = os.stat(e.path, follow_symlinks=False) if sys.platform == "win32" \
+                        else e.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue
                 except OSError as err:

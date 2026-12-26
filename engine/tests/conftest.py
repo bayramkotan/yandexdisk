@@ -32,10 +32,10 @@ class Pair:
     def write(self, rel, text):
         p = self.local / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
+        p.write_bytes(text.encode())
 
     def files(self):
-        return {str(p.relative_to(self.local)): p.read_text() for p in self.local.rglob("*")
+        return {p.relative_to(self.local).as_posix(): p.read_bytes().decode() for p in self.local.rglob("*")
                 if p.is_file() and engine.PRIVATE not in p.parts}
 
     def trash(self):
@@ -51,6 +51,7 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "state"))
     monkeypatch.delenv("YANDEXDISK_PROFILE", raising=False)

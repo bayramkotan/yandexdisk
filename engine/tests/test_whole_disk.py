@@ -123,9 +123,10 @@ def test_never_next_to_a_running_daemon(fake, disk, tmp_path):
     p = whole(fake, disk)
     assert p.sync()
     fakebin = tmp_path / "yandex-disk"
-    os.symlink("/bin/sleep", fakebin)
+    fakebin.write_text("#!/bin/sh\nread line\n")          # stays until its input ends
+    fakebin.chmod(0o755)
     e = p.engine()
-    d = subprocess.Popen([str(fakebin), "60"])
+    d = subprocess.Popen([str(fakebin)], stdin=subprocess.PIPE)
     try:
         time.sleep(0.2)
         assert engine.daemon_running()

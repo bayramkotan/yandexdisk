@@ -46,7 +46,8 @@ def test_an_old_token_is_renewed(fake, monkeypatch):
     monkeypatch.setattr(auth, "_post", lambda path, data: {"access_token": "good", "refresh_token": "r2"})
     from yandexdisk_engine import api
     assert api.Client(pause=0.01).meta("/")["type"] == "dir"
-    assert auth._path().stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":                           # there the folder of the user is private already
+        assert auth._path().stat().st_mode & 0o777 == 0o600
     assert store.read_json(auth._path(), {})["refresh_token"] == "r2"
 
 

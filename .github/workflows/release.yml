@@ -19,6 +19,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.10", "3.12", "3.13"]
     steps:
@@ -152,7 +153,7 @@ jobs:
 
   appimage:
     needs: test
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -283,10 +284,9 @@ jobs:
         with:
           name: dist-engine
           path: dist/
-      - name: Publish yandexdisk-engine to PyPI
+      - name: Publish yandexdisk-engine to PyPI (trusted publishing, no token)
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
 
   publish:
@@ -301,7 +301,6 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
       - name: GitHub release
         env:
