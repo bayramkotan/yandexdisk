@@ -178,7 +178,7 @@ def test_unreadable_folder_is_not_a_deletion(pair, fake, monkeypatch):
     real = os.scandir
 
     def scandir(p):
-        if str(p).endswith("/d"):
+        if os.path.basename(str(p)) == "d":
             raise PermissionError(13, "Permission denied")
         return real(p)
     monkeypatch.setattr(engine.os, "scandir", scandir)
@@ -428,4 +428,35 @@ def test_no_to_waiting_deletions_brings_the_files_back(pair, fake):
     finally:
         e.stop()
         t.join()
+        e.close()
+
+
+@pytest.mark.parametrize("change", ["new file", "saved again"])
+def test_saved_while_the_engine_looks_at_the_other_side(pair, fake, change):
+    """A file saved between the look at this folder and the end of the pass goes up soon, and not only
+    when Yandex Disk is listed again."""
+    pair.write("old.md", "1")
+    assert pair.sync()
+    pair.cfg.local_seconds, pair.cfg.remote_seconds = 0.2, 600.0
+    pair.cfg.save()
+    e = pair.engine()
+    look, name, late = e.look_remote, "new.md" if change == "new file" else "old.md", []
+
+    def look_remote(full):
+        out = look(full)
+        if not late:
+            late.append(1)
+            pair.write(name, "saved meanwhile")
+        return out
+    e.look_remote = look_remote
+    t = threading.Thread(target=e.run)
+    t.start()
+    try:
+        end = time.time() + 8
+        while fake.files().get(name) != "saved meanwhile":
+            assert time.time() < end, (e.status, fake.files())
+            time.sleep(0.05)
+    finally:
+        e.stop()
+        t.join(10)
         e.close()

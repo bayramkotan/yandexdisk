@@ -257,6 +257,7 @@ class Engine:
         self._active: dict[str, dict] = {}
         self._problems: dict[str, str] = {}
         self._deferred = False
+        self._scanned = 0                         # fingerprint of what the last pass compared
 
     # -------------------------------------------------------------- reporting
     def report(self, force: bool = True, **kw) -> None:
@@ -336,11 +337,17 @@ class Engine:
 
     def fingerprint(self) -> int:
         """Changes whenever anything in the folder does. Reads no file contents."""
-        return hash(frozenset((p, "" if d else _sig(st)) for p, st, d in self.walk()))
+        return self._print(self.walk())
+
+    @staticmethod
+    def _print(items) -> int:
+        return hash(frozenset((p, "" if d else _sig(st)) for p, st, d in items))
 
     def scan_local(self) -> dict[str, Entry]:
         known, seen, out = self.index.hashes(), {}, {}
-        for p, st, is_dir in self.walk():
+        items = list(self.walk())
+        self._scanned = self._print(items)
+        for p, st, is_dir in items:
             if is_dir:
                 out[p] = Entry("dir")
                 continue
@@ -922,11 +929,8 @@ class Engine:
                     seen = 0
                 ok, trouble = self.attempt(force)
                 self._clean_trash()
-                if trouble in ("", "failed"):
-                    try:                          # our own downloads are not news
-                        seen = self.fingerprint() if not self._deferred and ok else seen
-                    except (Hold, OSError):
-                        pass
+                if ok:                            # the last pass saw our own downloads, so they are not news;
+                    seen = self._scanned          # what was saved since that look is, and must not be taken for seen
                 wait = 0.0 if trouble in ("", "deferred") else min(max(wait * 2, 10.0), 300.0)
                 note = f"{self.status['state']}: {self.status['message']}"
                 if trouble and trouble != "deferred" and note != last_note:
